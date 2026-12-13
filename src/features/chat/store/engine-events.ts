@@ -807,6 +807,10 @@ function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
 }
 
+// OMP ACP sends one complete text chunk per failed server before the first
+// reply. Match both recovery variants, including the server in the reauth hint.
+const OMP_MCP_STARTUP = /^MCP server "([^"\r\n]+)" failed to connect: .+\. Its tools are unavailable until (?:it is reauthorized \(\/mcp reauth \1\) or )?the client restarts the session\.$/s;
+
 function onDelta(
   event: ChatEngineEvent,
   key: string,
@@ -816,7 +820,16 @@ function onDelta(
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const text = filterInternalFrameDelta(event.runId, event.data as string);
+  const chunk = event.data as string;
+  if (event.engine === "omp" && chunk.startsWith('MCP server "') &&
+      !streamDisplayContexts.has(event.runId) && OMP_MCP_STARTUP.test(chunk)) {
+    const previous = deps.get().bySession[key]?.error;
+    patchSession(deps.set, key, {
+      error: previous?.startsWith('MCP server "') ? `${previous}\n${chunk}` : chunk,
+    });
+    return;
+  }
+  const text = filterInternalFrameDelta(event.runId, chunk);
   if (!text) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
   bufferStreamPart(
@@ -1324,6 +1337,24 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
   };
 }
 
+// ACP can send the provider's error as reply text before rejecting the prompt.
+// Only the current live segment can contain that echo, even after an rAF flush.
+function settleFailedReply(rows: Message[], detail: string | undefined): Message[] {
+  const settled = settleLiveRows(rows);
+  if (!detail) return settled;
+  for (let i = rows.length - 1; i >= 0 && rows[i].live; i--) {
+    const row = rows[i];
+    if (row.role !== "assistant") continue;
+    if (!row.text.endsWith(detail)) break;
+    // settleLiveRows owns a fresh array and fresh copies of all live rows.
+    const reply = row.text.slice(0, -detail.length);
+    if (reply.trim()) settled[i].text = reply;
+    else settled.splice(i, 1);
+    break;
+  }
+  return settled;
+}
+
 function onError(
   event: ChatEngineEvent,
   key: string,
@@ -1351,7 +1382,10 @@ function onError(
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = settleLiveRows(
+    const detail = event.engine === "omp"
+      ? /^Internal error: (?:Provider request failed|Agent run failed): (.+)$/s.exec(rawError)?.[1]
+      : undefined;
+    let messages = settleFailedReply(
       pending
         ? applyStreamParts(
             cur.messages,
@@ -1360,12 +1394,14 @@ function onError(
             pending.effort ?? stampedEffort(deps, event.engine, key),
           )
         : cur.messages,
+      detail,
     );
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
     if (durationMs != null) {
       for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === "user") break;
         if (messages[i].role === "assistant") {
           messages = [
             ...messages.slice(0, i),

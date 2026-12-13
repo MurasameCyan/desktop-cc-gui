@@ -22,8 +22,8 @@ export const ConversationToc = memo(function ConversationToc(props: Conversation
   const countWidth = 2 * String(props.turns.length).length + 1;
   return (
     <div
-      className="pointer-events-none order-last z-10 shrink-0 pt-3 pr-3 text-caption-1-medium tabular-nums"
-      style={{ width: `calc(3.25rem + ${countWidth}ch)` }}
+      className="pointer-events-none z-10 min-w-[72px] shrink-0 pt-3 pr-2 pl-3 text-caption-1-medium tabular-nums"
+      style={{ width: `calc(3.75rem + ${countWidth}ch)` }}
     >
       {visible && <TurnDirectory {...props} />}
     </div>
@@ -126,7 +126,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         {...(!expanded ? { inert: "" } : {})}
         className={cx(
           // Start at the bottom of the pill and stop above ScrollControl.
-          "absolute top-11 right-3 bottom-14 flex w-80 max-w-[min(calc(100%-1.5rem),calc(100vw-2rem))] flex-col",
+          "absolute top-11 bottom-14 left-3 flex w-80 max-w-[min(calc(100%-1.5rem),calc(100vw-2rem))] flex-col",
           "transition-[opacity,translate,visibility] duration-150 ease-out motion-reduce:transition-none",
           !expanded && "invisible -translate-y-1 opacity-0",
         )}

@@ -27,6 +27,7 @@ import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { ConversationToc } from "./ConversationToc";
+import { MIN_CONVERSATION_TURNS } from "./conversation-toc";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { createTimelineRowsBuilder, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
@@ -1232,15 +1233,12 @@ export const MessageTimeline = memo(function MessageTimeline({
             onClose={() => setSearchOpen(false)}
           />
         )}
-        {/* The rail is absolutely positioned, so its band must be reserved here or
-            a narrow window slides the centered column under the dashes. Only when
-            the rail actually renders (anchors present) — otherwise the padding
-            would be lopsided for no reason. */}
+        {/* The directory reserves the rail's left gutter once it appears. */}
         <div
           ref={scrollRef}
           className={cx(
-            "min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4",
-            anchors.length > 0 && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
+            "min-h-0 flex-1 overflow-y-auto overflow-x-hidden pr-4",
+            anchors.length === 0 ? "pl-4" : anchors.length < MIN_CONVERSATION_TURNS && MESSAGE_ANCHOR_RAIL_BAND_CLASS,
           )}
         >
           <div data-sentinel className="h-px" />

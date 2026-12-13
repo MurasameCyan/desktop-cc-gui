@@ -3,7 +3,7 @@ import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-
 import { ipc, type Message } from "@/lib/ipc";
 import { selectActiveMonitorStatuses } from "../active-monitor";
 import type { ChatStore } from "./types";
-import { EMPTY_SESSION, runRouting } from "./stream";
+import { EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
 import * as notifications from "@/lib/notifications";
 import i18n from "@/lib/i18n";
 
@@ -186,6 +186,89 @@ describe("engine-events notifications", () => {
     );
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, "401 Unauthorized");
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
+  });
+
+  const omp = { runId: "omp-run", sessionId: "s-1", engine: "omp" };
+  const warning = 'MCP server "anything-analyzer" failed to connect: connect ECONNREFUSED. Its tools are unavailable until it is reauthorized (/mcp reauth anything-analyzer) or the client restarts the session.';
+
+  it("shows consecutive OMP startup failures together and keeps the run alive", () => {
+    const { state, deps } = createDeps(false, omp.runId);
+    const second = warning.replaceAll("anything-analyzer", "idapro");
+    const third = 'MCP server "local" failed to connect: spawn ENOENT. Its tools are unavailable until the client restarts the session.';
+    handleEngineEvents([
+      { ...omp, seq: 1, kind: "delta", data: warning },
+      { ...omp, seq: 2, kind: "delta", data: second },
+      { ...omp, seq: 3, kind: "delta", data: third },
+    ], deps);
+    const during = state.bySession[KEY];
+    handleEngineEvents([
+      { ...omp, seq: 4, kind: "delta", data: "Ready" },
+      { ...omp, seq: 5, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(during).toMatchObject({ streaming: true, error: [warning, second, third].join("\n") });
+    expect(state.bySession[KEY].messages.slice(2)).toMatchObject([{ role: "assistant", text: "Ready" }]);
+    expect(state.bySession[KEY].error).toBeNull();
+    expect(notifications.notifyTurnError).not.toHaveBeenCalled();
+  });
+
+  it("keeps a quoted MCP warning and HTTP status in a normal OMP reply", () => {
+    const { state, deps } = createDeps(false, omp.runId);
+    handleEngineEvents([
+      { ...omp, seq: 1, kind: "delta", data: "401 Unauthorized\n" },
+      { ...omp, seq: 2, kind: "delta", data: warning },
+      { ...omp, seq: 3, kind: "done", data: { usage: null } },
+    ], deps);
+    expect(state.bySession[KEY].messages.at(-1)?.text).toBe(`401 Unauthorized\n${warning}`);
+  });
+
+  it("keeps only the banner when the entire flushed reply is an OMP error", () => {
+    const { state, deps } = createDeps(false, omp.runId);
+    const detail = '401 Unauthorized\n{"error":"invalid key"}';
+    const error = `Internal error: Provider request failed: ${detail}`;
+    const history = [...state.bySession[KEY].messages, { role: "user" as const, seq: 3, text: "Again", ts: null }];
+    state.bySession[KEY].messages = history;
+    state.bySession[KEY].turnStartedAt = Date.now() - 100;
+    handleEngineEvents([{ ...omp, seq: 1, kind: "delta", data: detail }], deps);
+    flushPendingStreams(deps.set);
+    handleEngineEvents([{ ...omp, seq: 2, kind: "error", data: error }], deps);
+    expect(state.bySession[KEY].messages).toEqual(history);
+    expect(state.bySession[KEY]).toMatchObject({ error, streaming: false });
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, error);
+  });
+
+  it("removes only the duplicated OMP provider-error suffix, preserving interleaved thinking", () => {
+    const { state, deps } = createDeps(false, omp.runId);
+    const detail = "401 Unauthorized";
+    const error = `Internal error: Provider request failed: ${detail}`;
+    handleEngineEvents([
+      { ...omp, seq: 1, kind: "delta", data: "Partial reply. " },
+      { ...omp, seq: 2, kind: "thinking", data: "Review" },
+      { ...omp, seq: 3, kind: "delta", data: detail },
+      { ...omp, seq: 4, kind: "error", data: error },
+    ], deps);
+    expect(state.bySession[KEY].messages.slice(2)).toMatchObject([
+      { role: "assistant", text: "Partial reply. ", live: false },
+      { role: "thinking", text: "Review", live: false },
+    ]);
+    expect(state.bySession[KEY].error).toBe(error);
+  });
+
+  it("preserves a different OMP reply when the provider fails", () => {
+    const { state, deps } = createDeps(false, omp.runId);
+    handleEngineEvents([
+      { ...omp, seq: 1, kind: "delta", data: "401 Unauthorized is an HTTP error." },
+      { ...omp, seq: 2, kind: "error", data: "Internal error: Provider request failed: 401 Unauthorized" },
+    ], deps);
+    expect(state.bySession[KEY].messages.at(-1)?.text).toBe("401 Unauthorized is an HTTP error.");
+  });
+
+  it("does not strip matching provider-error text from other engines", () => {
+    const { state, deps } = createDeps(false);
+    handleEngineEvents([
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "delta", data: "401 Unauthorized" },
+      { runId: "r-1", sessionId: "s-1", engine: "claude", seq: 4, kind: "error", data: "Internal error: Provider request failed: 401 Unauthorized" },
+    ], deps);
+    expect(state.bySession[KEY].messages.at(-1)).toMatchObject({ role: "assistant", text: "401 Unauthorized" });
   });
 
   it("settles and localizes a failed OpenCode permission reply, preserving the cause", () => {
