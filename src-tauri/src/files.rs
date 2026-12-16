@@ -1,12 +1,14 @@
 use base64::Engine as _;
+use encoding_rs::GBK;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::paths::{canonicalize_lenient, RelayToolsBoundary};
+pub(crate) use crate::paths::canonicalize_lenient;
+use crate::paths::RelayToolsBoundary;
 
 const MAX_READ_BYTES: usize = 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
 /// @-mention file index: bounds the walk on monster trees (the gitignore
 /// filter drops build output, the cap is the last line of defense).
@@ -32,6 +34,146 @@ pub struct FileContent {
     pub text: Option<String>,
     pub data_url: Option<String>,
     pub truncated: bool,
+    pub encoding: Option<String>,
+    pub bom: bool,
+    pub decode_error: bool,
+    pub line_ending: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum TextEncoding {
+    Utf8,
+    Gbk,
+}
+
+impl TextEncoding {
+    fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" => Some(Self::Utf8),
+            "gbk" | "gb2312" => Some(Self::Gbk),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Gbk => "gbk",
+        }
+    }
+}
+
+/// `complete` is false when the read was capped, so a character split by the
+/// cap is left out instead of being reported as a decode error.
+fn decode_text(
+    bytes: &[u8],
+    requested: Option<&str>,
+    complete: bool,
+) -> Result<(String, TextEncoding, bool, bool, &'static str), String> {
+    let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let encoding = match requested {
+        Some(name) => TextEncoding::from_name(name)
+            .ok_or_else(|| format!("unsupported text encoding: {name}"))?,
+        None if has_utf8_bom || std::str::from_utf8(bytes).is_ok() => TextEncoding::Utf8,
+        None => TextEncoding::Gbk,
+    };
+    let payload = if has_utf8_bom && matches!(encoding, TextEncoding::Utf8) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    let (text, decode_error) = match encoding {
+        TextEncoding::Utf8 => match std::str::from_utf8(payload) {
+            Ok(text) => (text.to_string(), false),
+            Err(_) => (String::from_utf8_lossy(payload).into_owned(), true),
+        },
+        TextEncoding::Gbk => {
+            let mut decoder = GBK.new_decoder_without_bom_handling();
+            let capacity = decoder
+                .max_utf8_buffer_length(payload.len())
+                .ok_or_else(|| "text too large to decode".to_string())?;
+            let mut text = String::with_capacity(capacity);
+            let (_, _, had_errors) = decoder.decode_to_string(payload, &mut text, complete);
+            // GB18030 four-byte sequences, A2E3 and A3A0 decode cleanly but are
+            // written back as other bytes, so saving would alter untouched text.
+            let changes_on_save =
+                complete && !had_errors && GBK.encode(&text).0.as_ref() != payload;
+            (text, had_errors || changes_on_save)
+        }
+    };
+    let line_ending = detect_line_ending(&text);
+    Ok((
+        text,
+        encoding,
+        has_utf8_bom && matches!(encoding, TextEncoding::Utf8),
+        decode_error,
+        line_ending,
+    ))
+}
+
+fn detect_line_ending(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count().saturating_sub(crlf);
+    let cr = text.matches('\r').count().saturating_sub(crlf);
+    if crlf >= lf && crlf >= cr && crlf > 0 {
+        "crlf"
+    } else if cr > lf {
+        "cr"
+    } else {
+        "lf"
+    }
+}
+
+fn encode_text(
+    text: &str,
+    encoding: &str,
+    bom: bool,
+    line_ending: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let encoding = TextEncoding::from_name(encoding)
+        .ok_or_else(|| format!("unsupported text encoding: {encoding}"))?;
+    let text = if let Some(line_ending) = line_ending {
+        let line_ending = match line_ending {
+            "lf" => "\n",
+            "crlf" => "\r\n",
+            "cr" => "\r",
+            other => return Err(format!("unsupported line ending: {other}")),
+        };
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if line_ending == "\n" {
+            normalized
+        } else {
+            normalized.replace('\n', line_ending)
+        }
+    } else {
+        text.to_string()
+    };
+    let mut bytes = match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Gbk => {
+            let (encoded, _, had_errors) = GBK.encode(&text);
+            if had_errors {
+                let mut line = 1;
+                let mut previous = '\0';
+                let character = text.chars().find(|&character| {
+                    // CRLF, CR and LF each end one line.
+                    if character == '\r' || (character == '\n' && previous != '\r') {
+                        line += 1;
+                    }
+                    previous = character;
+                    let mut buffer = [0; 4];
+                    GBK.encode(character.encode_utf8(&mut buffer)).2
+                });
+                let character = character.unwrap_or('\u{FFFD}');
+                return Err(format!("file_encoding_unrepresentable:{line}:{character}"));
+            }
+            encoded.into_owned()
+        }
+    };
+    if bom && matches!(encoding, TextEncoding::Utf8) {
+        bytes.splice(0..0, [0xEF, 0xBB, 0xBF]);
+    }
+    Ok(bytes)
 }
 
 #[derive(Serialize)]
@@ -58,22 +200,236 @@ fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// Workspace roots, user-granted directories and the pasted-images sandbox
-/// are the only trees the file commands may touch: `path` comes over IPC and
-/// would otherwise be an arbitrary-filesystem primitive.
-fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = db
-        .workspace_paths()
+
+/// Locally registered workspaces plus user-granted directories: the trees the
+/// user has authorized *on this machine* (a workspace registered from another
+/// host is a label, not an authorization — see `db::local_workspace_paths`).
+/// This is the one scope definition every consumer reuses —
+/// the IPC file commands (`ensure_allowed`) and the preview image reads
+/// (`read_scoped_image`, therefore the desktop protocol and the web bridge's
+/// `/file` route) — so none of them can drift into its own allow-list. The
+/// pasted-image sandbox is deliberately not here: it lives under the
+/// never-served app home.
+pub(crate) fn content_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    // `local_workspace_paths`, not `workspace_paths`: a record registered from
+    // another host (`meta.wsl`) names a path on *that* host, and the same
+    // spelling here is a different directory the user never authorized.
+    db.local_workspace_paths()
         .unwrap_or_default()
         .iter()
         .chain(db.granted_roots().unwrap_or_default().iter())
         .filter_map(|w| canonicalize_lenient(Path::new(w)).ok())
-        .collect();
+        .collect()
+}
+
+/// Workspace roots, user-granted directories and the pasted-images sandbox
+/// are the only trees the file commands may touch: `path` comes over IPC and
+/// would otherwise be an arbitrary-filesystem primitive.
+fn allowed_roots(db: &crate::db::Db) -> Vec<PathBuf> {
+    let mut roots = content_roots(db);
     let pasted = crate::engine::images::pasted_images_dir();
     if let Ok(resolved) = canonicalize_lenient(&pasted) {
         roots.push(resolved);
     }
     roots
+}
+
+/// One canonical spelling for a request path and for every boundary root:
+/// symlinks and junctions resolved, Windows' verbatim prefix (`\\?\`) dropped.
+/// Two things went wrong when the sides were spelled differently: an app-data
+/// dir linked into a granted tree slipped past the deny list (the configured
+/// spelling never matched the real directory), and a `$HOME` handed out as
+/// `/var/...` while the request canonicalized to `/private/var/...` (macOS)
+/// refused an ordinary home image.
+pub(crate) fn boundary_path(path: &Path) -> Option<PathBuf> {
+    // `canonicalize_lenient` also covers a root that was never created (a
+    // fresh `~/.ssh`): it resolves the deepest existing ancestor and
+    // re-appends the missing names, so the comparison stays meaningful.
+    canonicalize_lenient(path).ok().map(strip_verbatim_prefix)
+}
+
+/// Extension → MIME for the images a preview may reference. Everything else is
+/// refused: `/file` used to hand out any file inside an authorized tree, so a
+/// script-free `sample.html` came back as `text/html` on the web app's own
+/// origin, where no script is needed to be same-origin with CC GUI.
+pub(crate) fn image_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "apng" => "image/apng",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "jpe" | "jpeg" | "jpg" => "image/jpeg",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
+/// Headers every preview-image response carries, for both read surfaces
+/// (desktop `ccgui-asset`, web `/file`).
+///
+/// `nosniff` keeps a text file named `x.png` from being sniffed into a
+/// document. An SVG is a *document* when its URL is opened directly and XML can
+/// carry script, so it also gets a CSP that forbids everything and sandboxes
+/// it (`<img>` use ignores response CSP, so previews are unaffected).
+/// `no-store` is what makes a revoked grant stop mattering immediately instead
+/// of after a cache eviction.
+pub(crate) fn image_response_headers(mime: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-store"),
+    ];
+    if mime == "image/svg+xml" {
+        headers.push((
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        ));
+    }
+    headers
+}
+
+/// Share root of a Windows network path (`\\server\share`), parsed lexically.
+///
+/// `None` for a local path. This deliberately never touches the filesystem: an
+/// unauthorized share has to be refused *before* anything canonicalizes it, or a
+/// preview request turns into an SMB lookup — a network round trip for a path
+/// nobody granted, and on some hosts a credential prompt attached to it.
+///
+/// Windows accepts `/` wherever it accepts `\`, so `//server/share/a.png` and
+/// `\\server/share\a.png` name the same share as the canonical spelling. One
+/// form is produced first: a request that spells the share the other way must
+/// not skip the gate and land in `canonicalize` — the network round trip this
+/// function exists to prevent.
+fn unc_share_root(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy().replace('/', "\\");
+    // `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    let rest = match text.strip_prefix(r"\\?\") {
+        Some(verbatim) => verbatim.strip_prefix("UNC\\")?,
+        None => text.strip_prefix(r"\\")?,
+    };
+    let mut parts = rest.splitn(3, '\\');
+    let server = parts.next().filter(|part| !part.is_empty())?;
+    let share = parts.next().filter(|part| !part.is_empty())?;
+    Some(PathBuf::from(format!(r"\\{server}\{share}")))
+}
+
+/// The preview surface's read boundary, resolved for the request in hand:
+/// `$HOME` plus the workspaces and granted directories registered *right now*,
+/// minus the app home and the credential dirs. Deny beats allow.
+pub(crate) struct ImageBoundary {
+    allow: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
+}
+
+impl ImageBoundary {
+    fn current(db: &crate::db::Db) -> Self {
+        let home = boundary_path(&crate::paths::home_dir());
+        let mut allow: Vec<PathBuf> = home.iter().cloned().collect();
+        // `content_roots` already resolved symlinks; only the Windows verbatim
+        // prefix has to be dropped to spell them like a request path.
+        allow.extend(content_roots(db).into_iter().map(strip_verbatim_prefix));
+
+        let mut deny: Vec<PathBuf> = Vec::new();
+        // Portable mode can move the app home outside `$HOME`, where the static
+        // deny list cannot reach it.
+        deny.extend(boundary_path(&crate::paths::app_home()));
+        if let Some(home) = &home {
+            for name in [".ssh", ".aws", ".gnupg", ".ccgui-next"] {
+                deny.extend(boundary_path(&home.join(name)));
+            }
+        }
+        Self { allow, deny }
+    }
+
+    /// `canonical` comes from [`boundary_path`]. Deny roots are tested first: a
+    /// grant that happens to contain the app home (or a link pointing into it)
+    /// must not re-open it.
+    fn allows(&self, canonical: &Path) -> bool {
+        !self.deny.iter().any(|root| canonical.starts_with(root))
+            && self.allow.iter().any(|root| canonical.starts_with(root))
+    }
+
+    /// Prefix-only coverage for a path that must not be touched yet (a network
+    /// share root). Deny first, as everywhere; on the allow side a root may sit
+    /// inside the share (`\\nas\projects\app`) — the real-path check after
+    /// canonicalization narrows it down.
+    fn covers_lexically(&self, path: &Path) -> bool {
+        !self.deny.iter().any(|root| path.starts_with(root))
+            && self
+                .allow
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+    }
+}
+
+/// Canonical spelling of the *requested* path. Kept apart from
+/// [`boundary_path`] (which also resolves the boundary's own roots) so tests can
+/// count how often untrusted input reaches the filesystem: a network share must
+/// be authorized before the first such probe.
+fn request_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    REQUEST_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    boundary_path(path)
+}
+
+/// How many times a requested path has been canonicalized (tests only).
+#[cfg(test)]
+static REQUEST_PATH_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn request_path_probes() -> usize {
+    REQUEST_PATH_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The one authorization step behind every preview image read. Both read
+/// surfaces call it, and it re-reads the database on every call, so revoking a
+/// grant, removing a workspace or granting again takes effect on the next
+/// request instead of the next launch — which is what the settings page
+/// promises and what a session-long asset scope could not do.
+pub(crate) fn read_scoped_image(
+    path: &Path,
+    db: &crate::db::Db,
+) -> Option<(Vec<u8>, &'static str)> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    // The extension decides first: it is pure, so a non-image never costs a
+    // filesystem probe (and an unmapped extension is never served, whatever the
+    // file contains). The type that gets served is re-derived from the resolved
+    // target below.
+    image_content_type(path)?;
+    // Only the preview knows the document directory. Resolving a relative
+    // path here would silently look in the app's working directory instead.
+    if !path.is_absolute() {
+        return None;
+    }
+    let boundary = ImageBoundary::current(db);
+    // A Windows share is decided lexically *before* the first probe: an
+    // unauthorized share must not be looked at, and an authorized one is
+    // re-checked against its canonical path below.
+    if let Some(share) = unc_share_root(path) {
+        if !boundary.covers_lexically(&share) {
+            return None;
+        }
+    }
+    let canonical = request_path(path)?;
+    // Boundary before existence: nothing outside it may learn whether a file
+    // is there. `canonical` is the *real* target, so a link pointing into a
+    // denied tree is refused here rather than by its own name.
+    if !boundary.allows(&canonical) || !canonical.is_file() {
+        return None;
+    }
+    // The requested name is only a hint: `pic.png` may be a symlink to
+    // `note.txt`, which the early filter above would happily have typed as an
+    // image. The realized target decides the type, and a target that is not an
+    // image is refused — a text file must never leave here labelled `image/png`.
+    let mime = image_content_type(&canonical)?;
+    if std::fs::metadata(&canonical).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    Some((std::fs::read(&canonical).ok()?, mime))
 }
 
 pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
@@ -140,8 +496,15 @@ fn ensure_allowed_with(
 /// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`); strip the
 /// prefix so granted roots are stored and displayed in normal form.
 /// Comparisons re-canonicalize both sides, so stripping is lossless here.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+///
+/// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`: dropping
+/// only `\\?\` would leave a literal `UNC\server\share` that no request path
+/// ever starts with, so a workspace on a network share stopped matching.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
     match s.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
         None => path,
@@ -278,7 +641,7 @@ pub async fn list_dir(
     .map_err(|e| e.to_string())?
 }
 
-fn is_image(path: &Path) -> bool {
+pub(crate) fn is_image(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -289,7 +652,7 @@ fn is_image(path: &Path) -> bool {
     )
 }
 
-fn image_mime(path: &Path) -> &'static str {
+pub(crate) fn image_mime(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -309,7 +672,11 @@ fn image_mime(path: &Path) -> &'static str {
 
 /// Sync body of `read_file`; the command wrapper runs it off the main
 /// thread via spawn_blocking (a 1MB read must not stall IPC).
-fn read_file_blocking(db: &crate::db::Db, path: &str) -> Result<FileContent, String> {
+fn read_file_blocking(
+    db: &crate::db::Db,
+    path: &str,
+    encoding_override: Option<&str>,
+) -> Result<FileContent, String> {
     let file = ensure_allowed(path, db)?;
     let meta = std::fs::metadata(&file).map_err(|e| format!("stat {}: {e}", file.display()))?;
     if is_image(&file) {
@@ -327,6 +694,10 @@ fn read_file_blocking(db: &crate::db::Db, path: &str) -> Result<FileContent, Str
             text: None,
             data_url: Some(data_url),
             truncated: false,
+            encoding: None,
+            bom: false,
+            decode_error: false,
+            line_ending: None,
         });
     }
     let mut bytes = Vec::new();
@@ -341,6 +712,13 @@ fn read_file_blocking(db: &crate::db::Db, path: &str) -> Result<FileContent, Str
     let truncated = bytes.len() > MAX_READ_BYTES;
     if truncated {
         bytes.truncate(MAX_READ_BYTES);
+        // A byte cap can split a UTF-8 scalar. Drop only the incomplete suffix
+        // so the valid prefix is not mistaken for legacy-encoded text.
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            if error.error_len().is_none() {
+                bytes.truncate(error.valid_up_to());
+            }
+        }
     }
     // Binary detection: NUL in the first 8KB.
     if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -349,13 +727,23 @@ fn read_file_blocking(db: &crate::db::Db, path: &str) -> Result<FileContent, Str
             text: None,
             data_url: None,
             truncated: false,
+            encoding: None,
+            bom: false,
+            decode_error: false,
+            line_ending: None,
         });
     }
+    let (text, encoding, bom, decode_error, line_ending) =
+        decode_text(&bytes, encoding_override, !truncated)?;
     Ok(FileContent {
         kind: "text".to_string(),
-        text: Some(String::from_utf8_lossy(&bytes).to_string()),
+        text: Some(text),
         data_url: None,
         truncated,
+        encoding: Some(encoding.name().to_string()),
+        bom,
+        decode_error,
+        line_ending: Some(line_ending.to_string()),
     })
 }
 
@@ -363,11 +751,14 @@ fn read_file_blocking(db: &crate::db::Db, path: &str) -> Result<FileContent, Str
 pub async fn read_file(
     db: tauri::State<'_, Arc<crate::db::Db>>,
     path: String,
+    encoding: Option<String>,
 ) -> Result<FileContent, String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || read_file_blocking(&db, &path))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        read_file_blocking(&db, &path, encoding.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -375,11 +766,20 @@ pub async fn write_file(
     db: tauri::State<'_, Arc<crate::db::Db>>,
     path: String,
     content: String,
+    encoding: Option<String>,
+    bom: Option<bool>,
+    line_ending: Option<String>,
 ) -> Result<(), String> {
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
         let file = ensure_allowed(&path, &db)?;
-        std::fs::write(&file, content).map_err(|e| format!("write {}: {e}", file.display()))
+        let bytes = encode_text(
+            &content,
+            encoding.as_deref().unwrap_or("utf-8"),
+            bom.unwrap_or(false),
+            line_ending.as_deref(),
+        )?;
+        std::fs::write(&file, bytes).map_err(|e| format!("write {}: {e}", file.display()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1161,6 +1561,178 @@ pub async fn list_file_index(
 mod tests {
     use super::*;
 
+    #[test]
+    fn decodes_gbk_and_preserves_encoding_when_saving() {
+        let source = [0xD6, 0xD0, 0xCE, 0xC4];
+        let (text, encoding, bom, decode_error, _) = decode_text(&source, None, true).unwrap();
+        assert_eq!(text, "中文");
+        assert_eq!(encoding.name(), "gbk");
+        assert!(!bom);
+        assert!(!decode_error);
+        assert_eq!(
+            encode_text(&text, encoding.name(), bom, None)
+                .unwrap()
+                .as_slice(),
+            &source
+        );
+    }
+
+    #[test]
+    fn detects_utf8_bom_and_preserves_it_on_save() {
+        let source = [0xEF, 0xBB, 0xBF, b'h', b'i'];
+        let (text, encoding, bom, decode_error, _) = decode_text(&source, None, true).unwrap();
+        assert_eq!(text, "hi");
+        assert_eq!(encoding.name(), "utf-8");
+        assert!(bom);
+        assert!(!decode_error);
+        assert_eq!(
+            encode_text(&text, encoding.name(), bom, None)
+                .unwrap()
+                .as_slice(),
+            &source
+        );
+    }
+
+    #[test]
+    fn requested_encoding_overrides_automatic_detection() {
+        let source = [0xD6, 0xD0, 0xCE, 0xC4];
+        let (text, encoding, _, decode_error, _) =
+            decode_text(&source, Some("utf-8"), true).unwrap();
+        assert_eq!(encoding.name(), "utf-8");
+        assert!(decode_error);
+        assert!(text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn rejects_gbk_save_when_text_has_unrepresentable_characters() {
+        assert_eq!(
+            encode_text("中文🛠", "gbk", false, None).unwrap_err(),
+            "file_encoding_unrepresentable:1:🛠"
+        );
+    }
+
+    #[test]
+    fn preserves_crlf_when_saving_editor_text() {
+        let source = b"first\r\nsecond\r\n";
+        let (text, _, _, _, line_ending) = decode_text(source, None, true).unwrap();
+        assert_eq!(line_ending, "crlf");
+        assert_eq!(
+            encode_text(&text, "utf-8", false, Some(line_ending))
+                .unwrap()
+                .as_slice(),
+            source
+        );
+    }
+
+    #[test]
+    fn truncated_utf8_cut_mid_character_stays_utf8() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let workspace = Scratch::new();
+        grant_root_in(&db, &workspace.0.to_string_lossy()).unwrap();
+        for pad in 0..3 {
+            let mut source = vec![b'a'; pad];
+            while source.len() <= MAX_READ_BYTES {
+                source.extend_from_slice("这是一份普通的中文说明文档内容".as_bytes());
+            }
+            let path = workspace.0.join(format!("big-{pad}.md"));
+            std::fs::write(&path, source).unwrap();
+            let content = read_file_blocking(&db, path.to_str().unwrap(), None).unwrap();
+            assert!(content.truncated, "pad {pad}");
+            assert_eq!(content.encoding.as_deref(), Some("utf-8"), "pad {pad}");
+            assert!(!content.decode_error, "pad {pad}");
+            let text = content.text.unwrap();
+            assert!(text.contains("这是一份普通的中文说明文档内容"), "pad {pad}");
+            assert!(!text.contains('\u{FFFD}'), "pad {pad}");
+        }
+    }
+
+    #[test]
+    fn truncated_gbk_is_still_detected_as_gbk() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let workspace = Scratch::new();
+        grant_root_in(&db, &workspace.0.to_string_lossy()).unwrap();
+        let encoded = GBK.encode("这是一份普通的中文说明文档内容").0;
+        // pad 1 makes the byte cap land between the two bytes of a character.
+        for pad in 0..2 {
+            let mut source = vec![b'a'; pad];
+            while source.len() <= MAX_READ_BYTES {
+                source.extend_from_slice(&encoded);
+            }
+            let path = workspace.0.join(format!("big-gbk-{pad}.txt"));
+            std::fs::write(&path, source).unwrap();
+            let content = read_file_blocking(&db, path.to_str().unwrap(), None).unwrap();
+            assert!(content.truncated, "pad {pad}");
+            assert_eq!(content.encoding.as_deref(), Some("gbk"), "pad {pad}");
+            assert!(!content.decode_error, "pad {pad}");
+            let text = content.text.unwrap();
+            assert!(
+                text[pad..].starts_with("这是一份普通的中文说明文档内容"),
+                "pad {pad}"
+            );
+            assert!(!text.contains('\u{FFFD}'), "pad {pad}");
+        }
+    }
+
+    #[test]
+    fn gbk_bytes_that_cannot_be_written_back_identically_are_read_only() {
+        // GB18030 four-byte sequence, A2E3 (saved back as 80) and A3A0 (saved back as A1A1).
+        for source in [&[0x81, 0x30, 0x81, 0x30][..], &[0xA2, 0xE3], &[0xA3, 0xA0]] {
+            let (_, encoding, _, decode_error, _) = decode_text(source, Some("gbk"), true).unwrap();
+            assert_eq!(encoding.name(), "gbk");
+            assert!(decode_error, "{source:02X?}");
+        }
+    }
+
+    #[test]
+    fn gbk_refusal_counts_cr_and_crlf_lines() {
+        assert_eq!(
+            encode_text("一\n二\n三✓\n", "gbk", false, Some("cr")).unwrap_err(),
+            "file_encoding_unrepresentable:3:✓"
+        );
+        assert_eq!(
+            encode_text("一\n二✓\n", "gbk", false, Some("crlf")).unwrap_err(),
+            "file_encoding_unrepresentable:2:✓"
+        );
+    }
+
+    #[test]
+    fn manual_gbk_does_not_follow_a_utf8_bom() {
+        let mut source = vec![0xEF, 0xBB, 0xBF];
+        source.extend_from_slice("中文\n".as_bytes());
+        let (text, encoding, bom, _, _) = decode_text(&source, Some("gbk"), true).unwrap();
+        assert_eq!(encoding.name(), "gbk");
+        assert!(!bom);
+        assert_eq!(text, GBK.decode_without_bom_handling(&source).0);
+    }
+
+    #[test]
+    fn utf16_bom_is_not_decoded_and_labelled_as_gbk() {
+        let mut source = vec![0xFF, 0xFE];
+        for unit in "中文内容".encode_utf16() {
+            source.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (text, _, _, decode_error, _) = decode_text(&source, None, true).unwrap();
+        assert_ne!(text, "中文内容");
+        assert!(decode_error);
+    }
+
+    #[test]
+    fn gbk_refusal_names_the_offending_character_and_line() {
+        let error = encode_text("第一行\n第二行✓\n", "gbk", false, None).unwrap_err();
+        assert_eq!(error, "file_encoding_unrepresentable:2:✓");
+    }
+
+    #[test]
+    fn missing_line_ending_preserves_input_bytes() {
+        let source = "first\r\nsecond\rthird\n";
+        assert_eq!(
+            encode_text(source, "utf-8", false, None).unwrap(),
+            source.as_bytes()
+        );
+    }
+
     /// Every trash goes through `move_to_trash`: the trash crate's own
     /// `delete` defaults to an osascript → Finder chain on macOS.
     #[test]
@@ -1227,12 +1799,12 @@ mod tests {
             ).unwrap();
             db.add_granted_root(&tools.to_string_lossy()).unwrap();
             assert!(list_dir_blocking(db, &tools.to_string_lossy(), None).is_err());
-            assert!(read_file_blocking(db, &secret.to_string_lossy()).is_err());
+            assert!(read_file_blocking(db, &secret.to_string_lossy(), None).is_err());
             assert!(ensure_allowed(&tools.join("new/deep/file").to_string_lossy(), db).is_err());
             assert!(grant_root_in(db, &tools.join("new/deep/file").to_string_lossy()).is_err());
             assert!(!tools.join("new").exists());
             assert_eq!(
-                read_file_blocking(db, &ordinary.to_string_lossy()).unwrap().text.as_deref(),
+                read_file_blocking(db, &ordinary.to_string_lossy(), None).unwrap().text.as_deref(),
                 Some("ordinary-fixture")
             );
             assert!(ensure_allowed(&home.join("workspace/new/deep/file").to_string_lossy(), db).is_ok());
@@ -1282,7 +1854,7 @@ mod tests {
         with_relay_fixture(|db, home, _, _| {
             let alias = home.join("workspace").join("tools-alias");
             assert!(crate::plugins::test_support::create_dir_link(&alias, &home.join("relay-tools")));
-            assert!(read_file_blocking(db, &alias.join("legacy.toml").to_string_lossy()).is_err());
+            assert!(read_file_blocking(db, &alias.join("legacy.toml").to_string_lossy(), None).is_err());
             assert!(ensure_allowed(&alias.join("uncreated/deep/file").to_string_lossy(), db).is_err());
             let root = home.join("workspace");
             assert!(!list_dir_blocking(db, &root.to_string_lossy(), None).unwrap().iter().any(|entry| entry.name == "tools-alias"));
@@ -1735,4 +2307,160 @@ mod tests {
         let all = list_file_index_blocking(&db, &root, true).unwrap();
         assert!(all.iter().any(|e| e.rel == "release/app.exe"));
     }
+
+    /// A workspace row registered from another host (`meta.wsl`, written only
+    /// by the plugin path for distro paths that do not exist here) is a path on
+    /// *that* host: the same spelling on this machine is a different directory,
+    /// so it must not widen the local read scope. Local worktrees carry
+    /// `meta.worktree` and stay authorized.
+    #[test]
+    fn content_roots_skip_remote_workspaces_but_keep_local_worktrees() {
+        let scratch = Scratch::new();
+        let worktree = Scratch::new();
+        let remote_path = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let insert = |id: &str, dir: &Path, meta: Option<&str>| {
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name, meta) VALUES(?1, ?2, 'ws', ?3)",
+                    rusqlite::params![id, dir.to_string_lossy().to_string(), meta],
+                )
+                .unwrap();
+        };
+        insert("w-worktree", &worktree.0, Some(r#"{"worktree":{"branch":"feature"}}"#));
+        insert(
+            "w-remote",
+            &remote_path.0,
+            Some(r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#),
+        );
+
+        let roots: Vec<PathBuf> = content_roots(&db)
+            .into_iter()
+            .map(strip_verbatim_prefix)
+            .collect();
+        let canonical =
+            |dir: &Path| strip_verbatim_prefix(std::fs::canonicalize(dir).unwrap());
+        assert!(
+            roots.contains(&canonical(&worktree.0)),
+            "a local worktree stays authorized: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&canonical(&remote_path.0)),
+            "a remote record must not authorize the local path of the same name: {roots:?}"
+        );
+    }
+
+    /// Extension table for the preview surface: the image types a Markdown
+    /// document can reference, and nothing else. `/file` used to answer with
+    /// `text/html` for a page sitting in an authorized tree.
+    #[test]
+    fn image_content_types_cover_the_preview_and_nothing_else() {
+        for (name, mime) in [
+            ("a.png", "image/png"),
+            ("a.PNG", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.apng", "image/apng"),
+            ("a.avif", "image/avif"),
+            ("a.bmp", "image/bmp"),
+            ("a.gif", "image/gif"),
+            ("a.ico", "image/x-icon"),
+            ("a.svg", "image/svg+xml"),
+            ("a.webp", "image/webp"),
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), Some(mime), "{name}");
+        }
+        for name in [
+            "sample.html",
+            "notes.txt",
+            "README.md",
+            "plugin.json",
+            "no-extension",
+            "x.png.html",
+            "bundle.zip",
+        ] {
+            assert_eq!(image_content_type(Path::new(name)), None, "{name}");
+        }
+    }
+
+    /// An SVG is a document when its URL is opened directly, and XML can carry
+    /// script; `<img>` use ignores response CSP, so the preview is unaffected.
+    #[test]
+    fn svg_responses_forbid_script_when_opened_directly() {
+        let png = image_response_headers("image/png");
+        assert!(png.contains(&("x-content-type-options", "nosniff")));
+        assert!(
+            !png.iter().any(|(name, _)| *name == "content-security-policy"),
+            "a PNG rendered through <img> needs no CSP"
+        );
+
+        let svg = image_response_headers("image/svg+xml");
+        let csp = svg
+            .iter()
+            .find(|(name, _)| *name == "content-security-policy")
+            .map(|(_, value)| *value)
+            .expect("a directly opened SVG needs a CSP");
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("sandbox"), "a directly opened SVG must not run script: {csp}");
+    }
+
+    /// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`.
+    /// Dropping only `\\?\` leaves `UNC\server\share`, which no request path
+    /// and no root ever starts with, so a workspace on a network share stopped
+    /// matching in the web route (it compared the request against that form).
+    #[test]
+    fn strips_the_verbatim_prefix_from_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+        // Already-normal spellings are untouched.
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"D:\proj\pic.png")),
+            PathBuf::from(r"D:\proj\pic.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\srv\share\pic.png")),
+            PathBuf::from(r"\\srv\share\pic.png")
+        );
+    }
+
+    /// Every spelling Windows accepts for `\\server\share` has to reach the same
+    /// lexical gate. `//server/share/pic.png` is what a URL-shaped path looks
+    /// like when it is *not* a web address, and `\\server/share\pic.png` is
+    /// what a mixed-spelling path looks like: both used to parse as `None` and
+    /// went on to `canonicalize` — an SMB round trip for a share nobody granted.
+    #[test]
+    fn unc_share_root_accepts_every_windows_separator_spelling() {
+        let share = Some(PathBuf::from(r"\\srv\share"));
+        for spelling in [
+            r"\\srv\share\pic.png",
+            "//srv/share/pic.png",
+            r"\\srv/share\pic.png",
+            "//srv/share\\pic.png",
+            r"\\srv\share",
+            r"\\?\UNC\srv\share\pic.png",
+        ] {
+            assert_eq!(unc_share_root(Path::new(spelling)), share, "{spelling}");
+        }
+        // A local path is never a share, whichever separator it uses.
+        for spelling in [
+            r"C:\proj\pic.png",
+            "C:/proj/pic.png",
+            "/tmp/pic.png",
+            r"\\srv",
+            "//srv",
+            // `//cdn.example.invalid/a.png` is *share-shaped* lexically; the
+            // frontend turns a scheme-relative web address into `https:` before
+            // it can ever become a path (markdown-image-src.ts), so no request
+            // reaches here in that shape.
+        ] {
+            assert_eq!(unc_share_root(Path::new(spelling)), None, "{spelling}");
+        }
+    }
+
 }

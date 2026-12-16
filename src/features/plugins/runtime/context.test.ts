@@ -17,12 +17,14 @@ import {
   sessionMenuRegistry,
   fileLinkMenuRegistry,
   settingsRegistry,
+  sidebarNavRegistry,
   statusBarRegistry,
   composerStatusRegistry,
   overlayRegistry,
   conversationModeRegistry,
   timelineRowRegistry,
   workspaceMenuRegistry,
+  mcpToolRegistry,
 } from "@ccgui/plugin-sdk";
 import { pluginBus } from "./events";
 import { setActiveComposerDraft } from "./composer-draft";
@@ -399,6 +401,29 @@ describe("createPluginContext", () => {
     await expect(ctx.bridge.invoke("list_engines")).rejects.toThrow(/unknown bridge/);
   });
 
+  it("侧栏入口需单独授权，多个入口隔离命名且卸载后清除", () => {
+    const def = { key: "main", label: () => "Sidebar", onOpen: vi.fn() };
+    const denied = createPluginContext(manifest(["ui:settings-section"]), fakeStorage(), { appVersion: "1.0.0" });
+    expect(() => denied.ctx.ui.registerSidebarNav(def)).toThrow(/ui:sidebar-entry/);
+    expect(sidebarNavRegistry.get("plugin:test-plugin:main")).toBeUndefined();
+    const handle = createPluginContext(manifest(["ui:sidebar-entry"]), fakeStorage(), { appVersion: "1.0.0" });
+    const dispose = handle.ctx.ui.registerSidebarNav(def);
+    const disposeOther = handle.ctx.ui.registerSidebarNav({ ...def, key: "other" });
+    try {
+      expect(sidebarNavRegistry.get("plugin:test-plugin:main")).toBeDefined();
+      expect(sidebarNavRegistry.get("plugin:test-plugin:other")).toBeDefined();
+      sidebarNavRegistry.get("plugin:test-plugin:main")!.onOpen();
+      expect(def.onOpen).toHaveBeenCalledOnce();
+      dispose();
+      expect(sidebarNavRegistry.get("plugin:test-plugin:main")).toBeUndefined();
+      expect(sidebarNavRegistry.get("plugin:test-plugin:other")).toBeDefined();
+    } finally {
+      dispose();
+      disposeOther();
+    }
+    expect(sidebarNavRegistry.get("plugin:test-plugin:other")).toBeUndefined();
+  });
+
   it("registers a settings section under plugin:<id> and the disposer removes it", () => {
     const { ctx } = createPluginContext(manifest(["ui:settings-section"]), fakeStorage(), {
       appVersion: "1.0.0",
@@ -525,7 +550,8 @@ describe("createPluginContext", () => {
     const bridge = await import("./session-run-bridge");
     const backend = fakeStorage();
     const { ctx } = createPluginContext(manifest(["host:session"]), backend, { appVersion: "1" });
-    const def = { engine: "pi", prompt: "review", workspacePath: "/w" };
+    expect(ctx.sessions.supportsResume).toBe(true);
+    const def = { engine: "pi", prompt: "review", workspacePath: "/w", sessionId: "existing" };
     await expect(ctx.sessions.startRun(def)).resolves.toEqual({ runId: "run-1", sessionId: "sess-1" });
     expect(bridge.startPluginChatRun).toHaveBeenCalledWith("test-plugin", def);
     await expect(
@@ -541,7 +567,7 @@ describe("createPluginContext", () => {
   it("sessions.startRun throws without host:session", () => {
     const backend = fakeStorage();
     const { ctx } = createPluginContext(manifest(["agent"]), backend, { appVersion: "1" });
-    expect(() => ctx.sessions.startRun({ engine: "pi", prompt: "p", workspacePath: "/w" })).toThrow(
+    expect(() => ctx.sessions.startRun({ engine: "pi", prompt: "p", workspacePath: "/w", sessionId: "existing" })).toThrow(
       /host:session/,
     );
     expect(() => ctx.sessions.interruptRun({ engine: "pi", workspacePath: "/w" })).toThrow(
@@ -929,6 +955,47 @@ describe("createPluginContext", () => {
     expect(ran).toBe(1);
     dispose();
     expect(commandRegistry.get("plugin:test-plugin:go")).toBeUndefined();
+  });
+
+  it("mcp.registerTool needs mcp:tool, offers <pluginId>__<key> and withdraws it on dispose", async () => {
+    const denied = createPluginContext(manifest([]), fakeStorage(), { appVersion: "1.0.0" });
+    expect(() =>
+      denied.ctx.mcp.registerTool({ key: "mark_pr", description: "Mark", run: () => null }),
+    ).toThrow(/mcp:tool/);
+
+    const { ctx } = createPluginContext(manifest(["mcp:tool"]), fakeStorage(), {
+      appVersion: "1.0.0",
+    });
+    const dispose = ctx.mcp.registerTool({
+      key: "mark_pr",
+      description: " Mark a PR ",
+      inputSchema: { type: "object", properties: { number: { type: "integer" } } },
+      run: (args) => ({ marked: args.number }),
+    });
+
+    const entry = mcpToolRegistry.get("plugin:test-plugin:mark_pr");
+    expect(entry).toMatchObject({
+      name: "test-plugin__mark_pr",
+      pluginName: "Test",
+      description: "Mark a PR",
+      inputSchema: { type: "object", properties: { number: { type: "integer" } } },
+    });
+    await expect(entry?.run({ number: 7 })).resolves.toEqual({ marked: 7 });
+    dispose();
+    expect(mcpToolRegistry.get("plugin:test-plugin:mark_pr")).toBeUndefined();
+  });
+
+  it("mcp.registerTool refuses a tool MCP clients could not list or call", () => {
+    const { ctx } = createPluginContext(manifest(["mcp:tool"]), fakeStorage(), {
+      appVersion: "1.0.0",
+    });
+    const tool = { key: "mark_pr", description: "Mark", run: () => null };
+    expect(() => ctx.mcp.registerTool({ ...tool, key: "Mark-PR" })).toThrow(/key "Mark-PR"/);
+    expect(() => ctx.mcp.registerTool({ ...tool, description: "  " })).toThrow(/description/);
+    expect(() => ctx.mcp.registerTool({ ...tool, inputSchema: { type: "string" } })).toThrow(
+      /inputSchema/,
+    );
+    expect(mcpToolRegistry.getSnapshot()).toHaveLength(0);
   });
 
   it("registerSessionMenuItem wraps run with the plugin guard and passes the target", () => {

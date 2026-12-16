@@ -538,18 +538,117 @@ fn qoder_encode_project_slug(path: &str) -> String {
     value.replace(['/', ':'], "-")
 }
 
+/// qodercli replaces non-ASCII-alphanumeric UTF-16 units with dashes.
+fn qoder_cli_project_slug(path: &str) -> String {
+    const PREFIX_LEN: usize = 200;
+    let mut slug = String::new();
+    let mut hash = 5381_i32;
+    for unit in path.encode_utf16() {
+        let ascii = u8::try_from(unit).ok().filter(u8::is_ascii_alphanumeric);
+        slug.push(ascii.map_or('-', char::from));
+        hash = hash.wrapping_mul(33) ^ i32::from(unit);
+    }
+    if slug.len() > PREFIX_LEN {
+        slug.truncate(PREFIX_LEN);
+        let mut hash = hash.unsigned_abs();
+        let mut suffix = Vec::new();
+        loop {
+            suffix.push(char::from_digit(hash % 36, 36).expect("base36 digit"));
+            hash /= 36;
+            if hash == 0 {
+                break;
+            }
+        }
+        slug.push('-');
+        slug.extend(suffix.into_iter().rev());
+    }
+    slug
+}
+
+struct CachedQoderCwd {
+    signature: (u64, std::time::SystemTime),
+    cwd: Option<String>,
+}
+
+static QODER_CWD_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, CachedQoderCwd>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+fn read_qoder_transcript_cwd(path: &Path, bucket: &str) -> Option<String> {
+    const HEAD_LINES: usize = 64;
+    // Use the first cwd consistent with the containing directory. Later
+    // turns can record another cwd (for example after entering a worktree).
+    // The shared head reader bounds both lines and bytes.
+    try_peek_head_json_lines(path, false, HEAD_LINES)
+        .ok()?
+        .into_iter()
+        .find_map(|line| {
+            let cwd = line.get("cwd")?.as_str()?;
+            (!cwd.is_empty()
+                && (qoder_cli_project_slug(cwd) == bucket || qoder_encode_project_slug(cwd) == bucket))
+                .then(|| cwd.to_owned())
+        })
+}
+
+fn qoder_transcript_cwd(path: &Path, bucket: &str, metadata: &std::fs::Metadata) -> Option<String> {
+    const CACHE_CAPACITY: usize = 4096;
+    let signature = metadata
+        .modified()
+        .ok()
+        .map(|mtime| (metadata.len(), mtime));
+    if let Some(signature) = signature {
+        if let Some(cached) = QODER_CWD_CACHE.lock().get(path) {
+            if cached.signature == signature {
+                return cached.cwd.clone();
+            }
+        }
+    }
+    let cwd = read_qoder_transcript_cwd(path, bucket);
+    if let Some(signature) = signature {
+        let mut cache = QODER_CWD_CACHE.lock();
+        if cache.len() >= CACHE_CAPACITY && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedQoderCwd {
+                signature,
+                cwd: cwd.clone(),
+            },
+        );
+    }
+    cwd
+}
+
 /// Candidate `<projects>/<slug>` dirs for one workspace — same spelling
 /// spread as [`claude_project_dirs`] (raw / trailing-trimmed / canonical).
-fn qoder_project_dirs(base: &Path, workspace: &Path) -> Vec<PathBuf> {
+/// `cli_encoded` marks the lossy qodercli namespace, where a transcript
+/// without a usable cwd must not be assigned by directory name alone.
+#[derive(Debug)]
+struct QoderProjectDir {
+    path: PathBuf,
+    cli_encoded: bool,
+}
+
+fn qoder_project_dirs(base: &Path, workspace: &Path) -> Vec<QoderProjectDir> {
     fn push(
-        out: &mut Vec<PathBuf>,
+        out: &mut Vec<QoderProjectDir>,
         seen: &mut std::collections::HashSet<String>,
         base: &Path,
         spelling: &str,
     ) {
-        let slug = qoder_encode_project_slug(spelling);
-        if !slug.is_empty() && seen.insert(slug.clone()) {
-            out.push(base.join(slug));
+        // Qoder also uses ASCII-sanitized project names (notably for Chinese
+        // and spaces). Prefer that spelling while retaining legacy dirs.
+        for (slug, cli_encoded) in [
+            (qoder_cli_project_slug(spelling), true),
+            (qoder_encode_project_slug(spelling), false),
+        ] {
+            if !slug.is_empty() && seen.insert(slug.clone()) {
+                out.push(QoderProjectDir {
+                    path: base.join(slug),
+                    cli_encoded,
+                });
+            }
         }
     }
     let mut out = Vec::new();
@@ -567,10 +666,23 @@ fn qoder_project_dirs(base: &Path, workspace: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn qoder_cwd_matches_workspace(
+    cwd: &str,
+    workspace: &Path,
+    canonical_workspace: Option<&Path>,
+) -> bool {
+    let cwd = Path::new(cwd);
+    cwd == workspace
+        || canonical_workspace.is_some_and(|canonical| {
+            std::fs::canonicalize(cwd).is_ok_and(|resolved| resolved == canonical)
+        })
+}
+
 /// Qoder sessions: `<config-home>/projects/<cwd-slug>/<sessionId>.jsonl`, one
 /// claude-shaped NDJSON file per session (reference qoder_history.rs). Each
 /// distribution (Global `~/.qoder` / CN `~/.qoder-cn`) owns an independent
-/// home. Slug-keyed per workspace, so discovery is a handful of readdirs.
+/// home. Directory candidates narrow the scan; the transcript cwd resolves
+/// collisions before session IDs are deduplicated.
 pub(super) fn discover_qoder(
     workspace: &Path,
     distribution: crate::engine::qoder::QoderDistribution,
@@ -579,8 +691,12 @@ pub(super) fn discover_qoder(
         crate::engine::engine_home(None, distribution.default_config_dir_name()).join("projects");
     let mut out = Vec::new();
     let mut seen_sessions = std::collections::HashSet::new();
+    let canonical_workspace = std::fs::canonicalize(workspace).ok();
     for dir in qoder_project_dirs(&base, workspace) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Some(bucket) = dir.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(&dir.path) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -591,6 +707,28 @@ pub(super) fn discover_qoder(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            match qoder_transcript_cwd(&path, bucket, &metadata) {
+                Some(cwd)
+                    if !qoder_cwd_matches_workspace(
+                        &cwd,
+                        workspace,
+                        canonical_workspace.as_deref(),
+                    ) =>
+                {
+                    continue;
+                }
+                // A lossy CLI bucket can contain sessions from several
+                // workspaces. Without a matching cwd there is no safe way to
+                // choose one; retain the old fallback only for legacy dirs.
+                None if dir.cli_encoded => continue,
+                _ => {}
+            }
             if !seen_sessions.insert(stem.to_string()) {
                 continue;
             }
@@ -603,6 +741,39 @@ pub(super) fn discover_qoder(
         }
     }
     out
+}
+
+/// True only when a readable transcript positively identifies another
+/// workspace. Unknown or unreadable ownership stays conservative during GC.
+pub(super) fn qoder_transcript_conflicts_with_workspace(path: &Path, workspace: &Path) -> bool {
+    let Some(bucket) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let canonical_workspace = std::fs::canonicalize(workspace).ok();
+    // A destructive GC decision must not depend on a cached head if the file
+    // was replaced while preserving its size and mtime.
+    read_qoder_transcript_cwd(path, bucket).is_some_and(|cwd| {
+        if Path::new(&cwd) == workspace {
+            return false;
+        }
+        // A dangling symlink or detached volume makes canonicalization fail.
+        // Without it, a spelling difference is not positive evidence that the
+        // transcript belongs elsewhere; preserve the user's indexed metadata.
+        let Some(canonical) = canonical_workspace.as_deref() else {
+            return false;
+        };
+        !qoder_cwd_matches_workspace(&cwd, workspace, Some(canonical))
+    })
 }
 
 /// OpenCode data roots holding `storage/{session,message,part}/…` and
@@ -1030,12 +1201,170 @@ fn discover_grok_in(sessions_root: &Path, workspace: &Path) -> Vec<SessionFile> 
     out
 }
 
+/// Match Windows drive/UNC paths as recorded by the CLI, the directory
+/// picker and the grant dialog, without probing paths that may be offline.
+pub(crate) fn agy_path_key(path: &Path) -> PathBuf {
+    let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    if let Some(unc) = path.strip_prefix("//?/unc/") {
+        return PathBuf::from(format!("//{unc}"));
+    }
+    PathBuf::from(path.strip_prefix("//?/").unwrap_or(&path))
+}
+
+#[derive(Default)]
+struct AgyWorkspaces {
+    launched: std::collections::HashMap<String, PathBuf>,
+    indexed: std::collections::HashMap<String, (PathBuf, i64)>,
+    granted: std::collections::HashSet<PathBuf>,
+    revoked: std::collections::HashMap<PathBuf, i64>,
+}
+
+#[cfg(any(windows, test))]
+fn agy_hints<K: Eq + std::hash::Hash, V>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(K, V)>,
+) -> Result<std::collections::HashMap<K, V>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut hints = std::collections::HashMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        match decode(row) {
+            Ok((key, value)) => {
+                hints.insert(key, value);
+            }
+            Err(e) => eprintln!("[scanner] skipping undecodable AGY workspace hint: {e}"),
+        }
+    }
+    Ok(hints)
+}
+
+impl AgyWorkspaces {
+    #[cfg(any(windows, test))]
+    fn load(db: &crate::db::Db) -> Result<Self, String> {
+        let granted = db.granted_roots()?.iter()
+            .map(|p| agy_path_key(p.as_ref()))
+            .collect();
+        let conn = db.read();
+        Ok(Self {
+            launched: agy_hints(
+                &conn,
+                "SELECT session_id, workspace_path FROM session_workspaces WHERE engine='agy'",
+                |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))),
+            )?,
+            indexed: agy_hints(
+                &conn,
+                "SELECT session_id, workspace_path, COALESCE(created_at, file_mtime_ms)
+                 FROM sessions WHERE engine='agy'",
+                |r| Ok((r.get(0)?, (agy_path_key(r.get::<_, String>(1)?.as_ref()), r.get(2)?))),
+            )?,
+            revoked: agy_hints(
+                &conn,
+                "SELECT path, agy_revoked_at FROM workspaces WHERE agy_revoked_at IS NOT NULL",
+                |r| Ok((agy_path_key(r.get::<_, String>(0)?.as_ref()), r.get(1)?)),
+            )?,
+            granted,
+        })
+    }
+
+    // A grant is mutable and may also be a registered project. Never use it
+    // to displace a direct match for the indexed workspace. An ancestor-only
+    // match can still be corrected by a unique project in the summary.
+    fn summary_owner<'a>(
+        &self,
+        id: &str,
+        paths: impl Iterator<Item = PathBuf>,
+        owner: impl Fn(&Path) -> Option<&'a PathBuf>,
+    ) -> Option<&'a PathBuf> {
+        let mut first = None;
+        let mut previous = None;
+        let mut primary = None;
+        let mut direct = false;
+        let mut ambiguous = false;
+        let mut first_direct = None;
+        let indexed = self.indexed.get(id);
+        for path in paths {
+            let Some(workspace) = owner(&path) else {
+                continue;
+            };
+            first.get_or_insert(workspace);
+            let path_key = agy_path_key(&path);
+            let workspace_key = agy_path_key(workspace);
+            let exact = path_key == workspace_key;
+            if exact {
+                first_direct.get_or_insert(workspace);
+            }
+            if indexed.is_some_and(|(old, _)| *old == workspace_key) {
+                if exact {
+                    return Some(workspace);
+                }
+                previous = Some(workspace);
+            }
+            // Revoking a formerly granted project is not new evidence of
+            // ownership. This affects only sessions predating the revocation.
+            let extra = self.granted.contains(&path_key)
+                || indexed.is_some_and(|(_, created)| {
+                    self.revoked.get(&path_key).is_some_and(|revoked| created <= revoked)
+                });
+            if !extra {
+                ambiguous |= primary.is_some_and(|other| other != workspace);
+                direct |= exact;
+                primary = Some(workspace);
+            }
+        }
+        if ambiguous {
+            previous.or(first)
+        } else if direct {
+            primary
+        } else {
+            // Two ancestor matches remain equally weak after a grant is revoked.
+            previous.or(first_direct).or(primary).or(first)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn discover_agy(
+    workspaces: &[PathBuf],
+    db: &crate::db::Db,
+) -> Result<Vec<SessionFile>, String> {
+    let hints = AgyWorkspaces::load(db)?;
+    Ok(discover_agy_in(
+        &crate::engine::agy::agy_home(),
+        workspaces,
+        Some(&hints),
+    ))
+}
+
+#[cfg(not(windows))]
+pub(super) fn discover_agy(workspaces: &[PathBuf]) -> Vec<SessionFile> {
+    discover_agy_in(&crate::engine::agy::agy_home(), workspaces, None)
+}
+
 /// Antigravity conversations live under `~/.gemini/antigravity-cli/` as
 /// sqlite files, indexed by `conversation_summaries.db` (`workspace_uris`).
-pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
-    let home = crate::engine::agy::agy_home();
+fn discover_agy_in(
+    home: &Path,
+    workspaces: &[PathBuf],
+    hints: Option<&AgyWorkspaces>,
+) -> Vec<SessionFile> {
+    let windows_roots = hints.map(|_| {
+        workspaces.iter().map(|root| (agy_path_key(root), root)).collect::<Vec<_>>()
+    });
+    let owner = |path: &Path| {
+        if let Some(roots) = &windows_roots {
+            let key = agy_path_key(path);
+            return roots.iter().filter(|(root, _)| key.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .map(|(_, root)| *root);
+        }
+        workspaces
+            .iter()
+            .filter(|workspace| same_or_child(path, workspace))
+            .max_by_key(|workspace| workspace.components().count())
+    };
     let conv_dir = home.join("conversations");
-    let mut by_id: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    let mut by_id = std::collections::HashMap::<String, &PathBuf>::new();
 
     if let Ok(conn) = rusqlite::Connection::open_with_flags(
         home.join("conversation_summaries.db"),
@@ -1052,9 +1381,16 @@ pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
                     if id.trim().is_empty() {
                         continue;
                     }
-                    if agy_uris_match_workspace(&uris, workspace) {
-                        let path = conv_dir.join(format!("{id}.db"));
-                        by_id.entry(id).or_insert(path);
+                    let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris) else {
+                        continue;
+                    };
+                    let paths = uris.iter().filter_map(|uri| file_uri_path(uri));
+                    let workspace = match hints {
+                        Some(hints) => hints.summary_owner(&id, paths, owner),
+                        None => paths.filter_map(|path| owner(&path)).next(),
+                    };
+                    if let Some(workspace) = workspace {
+                        by_id.entry(id).or_insert(workspace);
                     }
                 }
             }
@@ -1067,23 +1403,47 @@ pub(super) fn discover_agy(workspace: &Path) -> Vec<SessionFile> {
                 let Some(id) = id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if same_or_child(Path::new(&cwd), workspace) {
-                    by_id
-                        .entry(id.to_string())
-                        .or_insert_with(|| conv_dir.join(format!("{id}.db")));
+                if let Some(workspace) = owner(Path::new(&cwd)) {
+                    // The cached cwd identifies where the CLI ran. Summary URIs
+                    // can also include directories granted through --add-dir.
+                    if hints.is_some() {
+                        by_id.insert(id.to_string(), workspace);
+                    } else {
+                        by_id.entry(id.to_string()).or_insert(workspace);
+                    }
                 }
+            }
+        }
+    }
+
+    // Creation can precede the first summary. The latest-id cache may have
+    // advanced already, so the binding is also a source of candidates.
+    if let (Some(hints), Some(roots)) = (hints, &windows_roots) {
+        for (id, launched) in &hints.launched {
+            let key = agy_path_key(launched);
+            if let Some((_, workspace)) = roots.iter()
+                .filter(|(root, _)| *root == key)
+                .max_by_key(|(_, root)| *root == launched)
+            {
+                by_id.insert(id.clone(), workspace);
             }
         }
     }
 
     by_id
         .into_iter()
-        .filter(|(_, path)| path.is_file())
-        .map(|(session_id, file_path)| SessionFile {
-            engine: "agy",
-            session_id,
-            workspace_path: workspace.to_string_lossy().to_string(),
-            file_path,
+        .filter_map(|(session_id, workspace)| {
+            // Native IDs from the CLI must name a single file inside conversations/.
+            if hints.is_some() {
+                super::edit::validate_session_id(&session_id).ok()?;
+            }
+            let file_path = conv_dir.join(format!("{session_id}.db"));
+            file_path.is_file().then(|| SessionFile {
+                engine: "agy",
+                session_id,
+                workspace_path: workspace.to_string_lossy().into_owned(),
+                file_path,
+            })
         })
         .collect()
 }
@@ -1151,17 +1511,14 @@ pub(super) fn discover_minimax(workspace: &Path) -> Vec<SessionFile> {
     out
 }
 
-fn agy_uris_match_workspace(uris_json: &str, workspace: &Path) -> bool {
-    let Ok(uris) = serde_json::from_str::<Vec<String>>(uris_json) else {
-        return false;
-    };
-    uris.iter()
-        .any(|uri| file_uri_path(uri).is_some_and(|path| same_or_child(&path, workspace)))
-}
-
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(percent_decode_path(rest)))
+    let decoded = percent_decode_path(rest);
+    #[cfg(windows)]
+    if matches!(decoded.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        return Some(PathBuf::from(&decoded[1..]));
+    }
+    Some(PathBuf::from(decoded))
 }
 
 fn percent_decode_path(input: &str) -> String {
@@ -1406,6 +1763,201 @@ pub(super) fn path_is_under(path: &str, home: &Path) -> bool {
 mod tests {
     use super::super::scanner::tests::{scratch_dir, write_zstd_jsonl, HomeGuard, HOME_LOCK};
     use super::*;
+
+    #[test]
+    fn windows_agy_revoked_project_is_not_new_evidence_for_an_old_session() {
+        let home = scratch_dir("agy-revoked-project");
+        let db_path = home.join("app.db");
+        // Upgrade an existing workspaces table, then reopen after revoking.
+        rusqlite::Connection::open(&db_path).unwrap().execute_batch(
+            "CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL, last_opened_at INTEGER);
+             INSERT INTO workspaces(id,path,name) VALUES('p','D:/Projects/demo','demo'),('e','E:/Docs','docs');"
+        ).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = PathBuf::from("D:/Projects/demo");
+        let docs = PathBuf::from("E:/Docs");
+        let src = project.join("src");
+        let owner = |path: &Path| [&project, &docs].into_iter().find(|w| path.starts_with(w));
+        db.0.lock().execute_batch(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,created_at)
+             VALUES('agy','old','D:/Projects/demo','a.db',1,1,1);"
+        ).unwrap();
+        db.add_granted_root(&src.to_string_lossy()).unwrap();
+        let grant = r"e:\DOCS\";
+        db.add_granted_root(grant).unwrap();
+        let owner_for = |db: &crate::db::Db, id: &str| {
+            let hints = AgyWorkspaces::load(db).unwrap();
+            hints.summary_owner(id, [src.clone(), docs.clone()].into_iter(), owner)
+        };
+        assert_eq!(owner_for(&db, "old"), Some(&project));
+        db.remove_granted_root(grant).unwrap();
+        drop(db);
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        assert_eq!(owner_for(&db, "old"), Some(&project));
+        assert_eq!(db.granted_roots().unwrap(), [src.to_string_lossy()]);
+        // The new session has no such grant. Keep correcting an incorrect
+        // ancestor-only index using its single direct project.
+        db.0.lock().execute_batch(
+            "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,created_at)
+             SELECT 'agy','new','D:/Projects/demo','b.db',1,agy_revoked_at+1,agy_revoked_at+1
+             FROM workspaces WHERE id='e';"
+        ).unwrap();
+        assert_eq!(owner_for(&db, "new"), Some(&docs));
+        assert_eq!(owner_for(&db, "unindexed"), Some(&docs));
+        db.add_granted_root(r"\\?\D:\PROJECTS\demo\").unwrap();
+        let hints = AgyWorkspaces::load(&db).unwrap();
+        let manual = docs.join("manual");
+        for paths in [[&manual, &project], [&project, &manual]] {
+            assert_eq!(
+                hints.summary_owner("unindexed", paths.into_iter().cloned(), owner),
+                Some(&project),
+            );
+        }
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn windows_agy_skips_invalid_workspace_rows_and_keeps_valid_bindings() {
+        let home = scratch_dir("agy-invalid-workspace");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.0.lock().execute_batch(
+            "INSERT INTO workspaces(id,path,name) VALUES('p','D:/demo','demo');
+             INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES
+                ('agy','bad',X'ff','bad.db',1,1), ('agy','good','D:/demo','good.db',1,1);
+             INSERT INTO session_workspaces(engine,session_id,workspace_path) VALUES('agy',X'ff','D:/demo');"
+        ).unwrap();
+        db.remember_agy_workspace("good", r"\\?\d:\DEMO\").unwrap();
+        let hints = AgyWorkspaces::load(&db).unwrap();
+        assert_eq!(hints.launched.len(), 1);
+        assert_eq!(hints.launched["good"], PathBuf::from("D:/demo"));
+        assert_eq!(hints.indexed.len(), 1);
+        assert!(hints.indexed.contains_key("good"));
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn windows_agy_grant_changes_do_not_move_an_indexed_project() {
+        let project = PathBuf::from(r"D:\Projects\demo");
+        let docs = PathBuf::from(r"E:\Docs");
+        let manual = docs.join("manual");
+        let src = project.join("src");
+        let mut hints = AgyWorkspaces::default();
+        hints.indexed.insert("a".into(), (agy_path_key(&project), 1));
+        let owner = |path: &Path| [&project, &docs].into_iter().find(|w| path.starts_with(w));
+        for cwd in [&project, &src] {
+            for grants in [vec![cwd, &manual], vec![cwd], vec![], vec![&manual]] {
+                hints.granted = grants.into_iter().map(|p| agy_path_key(p)).collect();
+                for paths in [[cwd, &manual], [&manual, cwd]] {
+                    assert_eq!(
+                        hints.summary_owner("a", paths.into_iter().cloned(), owner),
+                        Some(&project),
+                        "cwd={cwd:?}, grants={:?}",
+                        hints.granted
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_agy_discovers_bound_files_before_the_first_summary() {
+        let home = scratch_dir("agy-bound-only");
+        let conversations = home.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let project = PathBuf::from(r"D:\Projects\demo");
+        let mut hints = AgyWorkspaces::default();
+        for id in ["a", "missing", "../outside"] {
+            hints.launched.insert(id.into(), project.clone());
+        }
+        hints
+            .launched
+            .insert("removed".into(), project.join("removed"));
+        for name in ["a.db", "missing.db-wal", "../outside.db", "removed.db"] {
+            std::fs::File::create(conversations.join(name)).unwrap();
+        }
+        let files = discover_agy_in(&home, std::slice::from_ref(&project), Some(&hints));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].session_id, "a");
+        assert_eq!(files[0].file_path, conversations.join("a.db"));
+        assert_eq!(Path::new(&files[0].workspace_path), project);
+        hints.launched.insert("a".into(), PathBuf::from(r"\\?\d:\projects\DEMO\"));
+        let files = discover_agy_in(&home, std::slice::from_ref(&project), Some(&hints));
+        assert_eq!(files.len(), 1);
+        assert_eq!(Path::new(&files[0].workspace_path), project);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_discovers_drive_uris_and_prefers_the_cached_project() {
+        let home = scratch_dir("windows-agy-discovery");
+        let conversations = home.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::create_dir_all(home.join("cache")).unwrap();
+        let root = PathBuf::from(r"D:\");
+        let project = PathBuf::from(r"D:\Projects\中文 demo");
+        let extra = PathBuf::from(r"E:\shared");
+        let conn = rusqlite::Connection::open(home.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)",
+            [],
+        )
+        .unwrap();
+        let project_uri = "file:///D:/Projects/%E4%B8%AD%E6%96%87%20demo";
+        for (id, uris) in [
+            ("uri-only", vec![project_uri]),
+            ("cached", vec!["file:///E:/shared", project_uri]),
+            ("missing", vec![project_uri]),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                rusqlite::params![id, serde_json::to_string(&uris).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        for file in ["uri-only.db", "cached.db", "fallback.db", "missing.db-wal"] {
+            std::fs::File::create(conversations.join(file)).unwrap();
+        }
+        let cwd = project.to_string_lossy();
+        let cached = serde_json::json!({
+            (cwd.as_ref()): "cached",
+            "D:\\Projects\\中文 demo\\src": "fallback",
+        });
+        std::fs::write(
+            home.join("cache").join("last_conversations.json"),
+            cached.to_string(),
+        )
+        .unwrap();
+
+        for workspaces in [
+            [root.clone(), extra.clone(), project.clone()],
+            [project.clone(), extra.clone(), root],
+        ] {
+            let files = discover_agy_in(&home, &workspaces, Some(&AgyWorkspaces::default()));
+            let mut ids: Vec<_> = files.iter().map(|file| file.session_id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["cached", "fallback", "uri-only"]);
+            assert!(files.iter().all(|file| Path::new(&file.workspace_path) == project));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn agy_file_uri_retains_posix_root() {
+        assert_eq!(
+            file_uri_path("file:///tmp/a%20b"),
+            Some(PathBuf::from("/tmp/a b"))
+        );
+        assert_eq!(
+            file_uri_path("file:///D:/Projects/demo"),
+            Some(PathBuf::from("/D:/Projects/demo"))
+        );
+    }
 
     /// Env-mutating guard for CLAUDE_CONFIG_DIR; shares HOME_LOCK so every
     /// env-dependent scanner test stays serialized.
@@ -1895,7 +2447,8 @@ mod tests {
         let slug = qoder_encode_project_slug(&workspace.to_string_lossy());
         let dir = home.join(".qoder").join("projects").join(&slug);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sess-1.jsonl"), "{}\n").unwrap();
+        let line = serde_json::json!({"cwd": workspace.to_string_lossy()});
+        std::fs::write(dir.join("sess-1.jsonl"), format!("{line}\n")).unwrap();
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
 
         let _guard = HomeGuard::set(&home);
@@ -1916,7 +2469,8 @@ mod tests {
         let slug = qoder_encode_project_slug(&workspace.to_string_lossy());
         let dir = home.join(".qoder-cn").join("projects").join(&slug);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sess-cn.jsonl"), "{}\n").unwrap();
+        let line = serde_json::json!({"cwd": workspace.to_string_lossy()});
+        std::fs::write(dir.join("sess-cn.jsonl"), format!("{line}\n")).unwrap();
 
         let _guard = HomeGuard::set(&home);
         let found = discover_qoder(&workspace, crate::engine::qoder::QoderDistribution::Cn);
@@ -1929,6 +2483,66 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn qoder_project_dirs_include_reported_chinese_windows_slug() {
+        let base = Path::new("projects");
+        let dirs = qoder_project_dirs(
+            base,
+            Path::new(r"E:\公司\深圳睿服科技\04Project\RFKJ\261015RuiFuOperationsBusiPlat"),
+        );
+        assert!(dirs.iter().any(|dir| dir.path == base.join(
+            "E------------04Project-RFKJ-261015RuiFuOperationsBusiPlat"
+        )));
+    }
+
+    #[test]
+    fn discover_qoder_accepts_sanitized_and_legacy_dirs_without_duplicates() {
+        let home = scratch_dir("qoder-unicode");
+        let workspace = home.join("中文 工作区");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let spelling = workspace.to_string_lossy();
+        let sanitized = super::super::claude_encode_project_path(&spelling);
+        let legacy = qoder_encode_project_slug(&spelling);
+        assert_ne!(sanitized, legacy);
+        let _guard = HomeGuard::set(&home);
+        for (distribution, config) in [
+            (crate::engine::qoder::QoderDistribution::Global, ".qoder"),
+            (crate::engine::qoder::QoderDistribution::Cn, ".qoder-cn"),
+        ] {
+            let base = home.join(config).join("projects");
+            for (slug, id) in [
+                (&sanitized, "shared"),
+                (&legacy, "shared"),
+                (&legacy, "legacy-only"),
+            ] {
+                let dir = base.join(slug);
+                std::fs::create_dir_all(&dir).unwrap();
+                let content = if slug == &sanitized {
+                    serde_json::json!({"cwd": workspace.to_string_lossy()}).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                std::fs::write(dir.join(format!("{id}.jsonl")), format!("{content}\n")).unwrap();
+            }
+            let found = discover_qoder(&workspace, distribution);
+            let mut ids: Vec<_> = found.iter().map(|file| file.session_id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["legacy-only", "shared"]);
+            assert!(found
+                .iter()
+                .all(|file| file.engine == distribution.engine_id()));
+            assert_eq!(
+                found
+                    .iter()
+                    .find(|file| file.session_id == "shared")
+                    .unwrap()
+                    .file_path,
+                base.join(&sanitized).join("shared.jsonl")
+            );
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     /// OpenCode session metadata jsons are matched to the workspace by their
@@ -2211,5 +2825,65 @@ mod tests {
         assert_eq!(found[0].session_id, "mvs_hit");
         assert!(found[0].file_path.ends_with("messages.jsonl"));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn qoder_cwd_cache_rechecks_changed_files_and_skips_unrelated_cwd() {
+        let home = scratch_dir("qoder-cwd-cache");
+        let frontend = home.join("前端");
+        let backend = home.join("后端");
+        let bucket = qoder_cli_project_slug(&frontend.to_string_lossy());
+        let transcript = home.join("session.jsonl");
+        let read = || {
+            qoder_transcript_cwd(&transcript, &bucket, &std::fs::metadata(&transcript).unwrap())
+        };
+        std::fs::write(&transcript, "{}\n").unwrap();
+        assert_eq!(read(), None);
+        let text = [
+            serde_json::json!({"cwd": "/unrelated"}),
+            serde_json::json!({"cwd": backend}),
+            serde_json::json!({"cwd": frontend}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        std::fs::write(&transcript, text).unwrap();
+        assert_eq!(read().as_deref(), backend.to_str());
+        assert_eq!(read().as_deref(), backend.to_str());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// 期望值来自 qodercli 1.1.83 的编码函数：按 UTF-16 码元替换非字母数字，
+    /// 超过 200 个字符时截断并追加对原路径计算的哈希。
+    #[test]
+    fn qoder_project_dirs_match_cli_for_astral_and_long_paths() {
+        let base = Path::new("projects");
+        let cases = [
+            (r"C:\".to_string(), "C--".to_string()),
+            ("/Users/a/🎉项目".to_string(), "-Users-a-----".to_string()),
+            ("/Users/a/𠮷野家".to_string(), "-Users-a-----".to_string()),
+            (
+                format!("/{}", "a".repeat(199)),
+                format!("-{}", "a".repeat(199)),
+            ),
+            (
+                format!("/{}", "a".repeat(200)),
+                format!("-{}-84q8za", "a".repeat(199)),
+            ),
+            (
+                format!("/Users/foo/{}proj", "很长的目录名/".repeat(40)),
+                format!("-Users-foo-{}-cxtcfr", "-".repeat(189)),
+            ),
+            (
+                format!(r"D:\工作\{}proj", r"很长的目录名\".repeat(40)),
+                format!("D{}-41qg6d", "-".repeat(199)),
+            ),
+        ];
+        for (workspace, slug) in cases {
+            let dirs = qoder_project_dirs(base, Path::new(&workspace));
+            assert!(
+                dirs.iter().any(|dir| dir.path == base.join(&slug)),
+                "{workspace} should map to {slug}, got {dirs:?}"
+            );
+        }
     }
 }

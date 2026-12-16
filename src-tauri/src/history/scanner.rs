@@ -2,6 +2,7 @@ use super::discovery::{
     codebuddy_transcripts, codex_candidates, discover_agy, discover_claude, discover_codebuddy_in,
     discover_grok, discover_kimi, discover_minimax, discover_opencode, discover_qoder,
     dsh_candidates, identify_head, is_codex_subagent_file, is_dsh_subagent_file,
+    qoder_transcript_conflicts_with_workspace,
     opencode_db_updated_times, opencode_db_visible_sessions, opencode_tree_file_superseded,
     opencode_tree_root, path_is_under, pi_family_candidates,
 };
@@ -22,7 +23,15 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// slash-prefixed titles). v10: internal frames are hidden only when a live
 /// capture validator recorded their identity, so summaries derived by the
 /// older "any JSON-valid frame" guess are stale.
-const TITLE_VERSION: &str = "10";
+/// v12：原生标题状态独立存储；迁移时保留已有 GUI 自定义名。
+/// v13：纯图片消息也能使会话可见，升级自 v12 时只需复核原先计数为零的记录。
+/// v14：Codex 导入轮次中的工具和通知不再参与标题、预览和正文搜索。
+pub(super) const TITLE_VERSION: &str = "14";
+
+/// Compaction rows affect the sidebar count, timestamp and last real reply
+/// even when the title and source file have not changed. Migrate only engines
+/// with changed extraction, independently of the older title migrations.
+const COMPACTION_VERSION: &str = "1";
 
 // ==================== Scan ====================
 
@@ -79,21 +88,41 @@ pub(super) fn scan_with_guard(
 // ---------- phase helpers (each stage is lock-free except where noted) ----------
 
 /// Enumerate every candidate session file (filename/index engines use no content).
-fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
+fn gather_candidates(workspaces: &[String], _db: &crate::db::Db) -> Result<Vec<Candidate>, String> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // CodeBuddy project dirs are CLI-private, so attribution needs each
     // transcript's recorded cwd. Its bounded cache reads only new/changed heads,
     // once per file rather than once per workspace.
     let codebuddy = codebuddy_transcripts();
+    #[cfg(windows)]
+    {
+        let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
+        let mut files = discover_agy(&roots, _db)?;
+        files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
+        for file in files {
+            if seen_paths.insert(file.file_path.clone()) {
+                candidates.push(Candidate {
+                    engine: file.engine,
+                    path: file.file_path,
+                    known_id: Some(file.session_id),
+                    known_workspace: Some(file.workspace_path),
+                });
+            }
+        }
+    }
     for workspace_path in workspaces {
         let workspace = PathBuf::from(workspace_path);
         // Filename/index-keyed engines identify cheaply per workspace.
+        #[cfg(not(windows))]
+        let agy = discover_agy(std::slice::from_ref(&workspace));
+        #[cfg(windows)]
+        let agy = std::iter::empty();
         for file in discover_claude(&workspace)
             .into_iter()
             .chain(discover_kimi(&workspace))
             .chain(discover_grok(&workspace))
-            .chain(discover_agy(&workspace))
+            .chain(agy)
             .chain(discover_minimax(&workspace))
             .chain(discover_qoder(
                 &workspace,
@@ -134,7 +163,7 @@ fn gather_candidates(workspaces: &[String]) -> Vec<Candidate> {
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 /// Stat every candidate and fold (path, size, mtime) into one signature. The
@@ -164,6 +193,19 @@ fn stat_all(
             signature_hasher.update(size.to_le_bytes());
             signature_hasher.update(mtime_ms.to_le_bytes());
         }
+        #[cfg(windows)]
+        if cand.engine == "agy" {
+            // A changed owner must invalidate the scan even when the DB has
+            // the same path, size and mtime (including after upgrading).
+            if let Some(workspace) = &cand.known_workspace {
+                signature_hasher.update(b"|agy_workspace=");
+                signature_hasher.update(workspace.as_bytes());
+                signature_hasher.update(b"|");
+            }
+        }
+        if cand.engine == "claude" {
+            signature_hasher.update(super::claude_sessions::title_signature(&cand.path).as_bytes());
+        }
         stats.push(sig);
     }
     (stats, format!("{:x}", signature_hasher.finalize()))
@@ -173,7 +215,32 @@ fn stat_all(
 /// changed unless indexed summaries were produced by an older derivation.
 struct Tier1 {
     signature: String,
-    retitle_pending: bool,
+    title_version: Option<String>,
+    refresh_compactions: bool,
+    codex_imports: HashSet<String>,
+}
+
+/// Use the old trigram index to avoid reopening every Codex rollout. With
+/// no index, a single row can only affect the title or preview; a longer
+/// transcript may also have tool pairs that change the message count.
+fn possible_codex_imports(conn: &rusqlite::Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT s.session_id FROM sessions s
+           LEFT JOIN fts_state f ON f.engine=s.engine AND f.session_id=s.session_id
+           WHERE s.engine='codex' AND (
+               s.session_id IN (
+                   SELECT m.session_id FROM messages_fts
+                   CROSS JOIN session_messages m ON m.id=messages_fts.rowid
+                   WHERE messages_fts MATCH '"[external_agent_tool_" OR "<task-notification>"'
+                     AND m.engine='codex'
+               )
+               OR s.title LIKE '<task-notification>%'
+               OR instr(s.preview, '[external_agent_tool_') = 1
+               OR (s.message_count > 1 AND (f.version IS NULL OR f.version LIKE 'failed:%'))
+           )"#,
+    )?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect()
 }
 
 fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, String> {
@@ -188,23 +255,31 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     let row_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap_or(0);
-    let title_version: Option<String> = conn
+    let (title_version, refresh_compactions): (Option<String>, bool) = conn
         .query_row(
-            "SELECT value FROM meta WHERE key='title_version'",
-            [],
-            |r| r.get(0),
+            "SELECT (SELECT value FROM meta WHERE key='title_version'),
+                    NOT EXISTS (SELECT 1 FROM meta WHERE key='compaction_version' AND value=?1)",
+            [COMPACTION_VERSION],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok();
-    // A summary derivation change invalidates every indexed title and preview:
-    // their old values cannot reliably identify which normalization rule is
-    // missing (for example, a visible prefix followed by a host-only tail).
-    let retitle_pending = title_version.as_deref() != Some(TITLE_VERSION);
-    if previous.as_deref() == Some(signature.as_str()) && row_count > 0 && !retitle_pending {
+        .map_err(|e| e.to_string())?;
+    if previous.as_deref() == Some(signature.as_str())
+        && row_count > 0
+        && title_version.as_deref() == Some(TITLE_VERSION)
+        && !refresh_compactions
+    {
         return Ok(None);
     }
+    let codex_imports = if title_version.as_deref() == Some(TITLE_VERSION) || row_count == 0 {
+        HashSet::new()
+    } else {
+        possible_codex_imports(&conn).map_err(|e| e.to_string())?
+    };
     Ok(Some(Tier1 {
         signature,
-        retitle_pending,
+        title_version,
+        refresh_compactions,
+        codex_imports,
     }))
 }
 
@@ -217,20 +292,21 @@ struct IndexedFile {
     mtime_ms: i64,
     engine: String,
     session_id: String,
+    workspace_path: String,
     accepted_signature: String,
+    native_title_signature: String,
 }
 
-/// Prefetch (brief lock) the stored per-file index state and, while a summary
-/// migration runs, mark every indexed path stale. Parsing remains lock-free.
+/// Mark only paths affected by a summary migration. Parsing remains lock-free.
 fn prefetch_stat_keys(
     db: &crate::db::Db,
-    retitle_pending: bool,
+    tier1: &Tier1,
 ) -> Result<(std::collections::HashMap<String, IndexedFile>, HashSet<String>), String> {
     let conn = db.0.lock();
     let mut stmt = conn
         .prepare(
             "SELECT file_path, file_size, file_mtime_ms, engine, session_id,
-                    accepted_frames_signature
+                    workspace_path, accepted_frames_signature, native_title_signature, message_count
              FROM sessions",
         )
         .map_err(|e| e.to_string())?;
@@ -243,25 +319,38 @@ fn prefetch_stat_keys(
                     mtime_ms: r.get(2)?,
                     engine: r.get(3)?,
                     session_id: r.get(4)?,
-                    accepted_signature: r.get(5)?,
+                    workspace_path: r.get(5)?,
+                    accepted_signature: r.get(6)?,
+                    native_title_signature: r.get(7)?,
                 },
+                r.get::<_, i64>(8)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut stats = std::collections::HashMap::new();
+    let mut stale = HashSet::new();
     for row in rows {
         match row {
-            Ok((path, indexed)) => {
+            Ok((path, indexed, count)) => {
+                // Earlier title migrations require rebuilding every summary.
+                let needs_refresh = match (tier1.title_version.as_deref(), TITLE_VERSION) {
+                    (Some(previous @ ("12" | "13")), "14") => {
+                        (previous == "12" && count == 0)
+                            || (indexed.engine == "codex" && tier1.codex_imports.contains(&indexed.session_id))
+                    }
+                    (previous, current) => previous != Some(current),
+                };
+                let stale_compaction = tier1.refresh_compactions
+                    && (matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
+                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()));
+                if needs_refresh || stale_compaction {
+                    stale.insert(path.clone());
+                }
                 stats.insert(path, indexed);
             }
             Err(e) => eprintln!("[scanner] skipping undecodable session stat row: {e}"),
         }
     }
-    let stale = if retitle_pending {
-        stats.keys().cloned().collect()
-    } else {
-        HashSet::new()
-    };
     Ok((stats, stale))
 }
 
@@ -277,7 +366,12 @@ struct PreparedUpsert {
     /// Signature of the recorded frame identities this summary was derived
     /// from; stored so the next scan can tell a stale summary from a fresh one.
     accepted_signature: String,
+    native_title_signature: String,
     summary: ScanSummary,
+}
+
+fn native_title_signature(cand: &Candidate) -> String {
+    if cand.engine == "claude" { super::claude_sessions::title_signature(&cand.path) } else { String::new() }
 }
 
 fn prepare_candidate(
@@ -287,7 +381,7 @@ fn prepare_candidate(
     stale_paths: &HashSet<String>,
     workspaces: &[String],
     accepted: &crate::db::AcceptedFrameIndex,
-) -> Option<PreparedUpsert> {
+) -> Result<Option<PreparedUpsert>, String> {
     let (size, mtime_ms) = sig;
     let path_str = cand.path.to_string_lossy().to_string();
     // Unchanged on disk, derived from the same recorded frame identities, and
@@ -300,9 +394,14 @@ fn prepare_candidate(
             .map_or("", |set| set.signature.as_str());
         if (indexed.size, indexed.mtime_ms) == sig
             && indexed.accepted_signature == current
+            && cand
+                .known_workspace
+                .as_ref()
+                .is_none_or(|workspace| workspace == &indexed.workspace_path)
+            && indexed.native_title_signature == native_title_signature(cand)
             && !stale_paths.contains(&path_str)
         {
-            return None;
+            return Ok(None);
         }
     }
     // Identify the session (peek only for head-keyed engines).
@@ -310,14 +409,14 @@ fn prepare_candidate(
         (Some(id), Some(ws)) => (id.clone(), ws.clone()),
         _ => {
             let Some((id, cwd)) = identify_head(cand.engine, &cand.path) else {
-                return None;
+                return Ok(None);
             };
             // Attribute only files belonging to a registered workspace.
             if !workspaces
                 .iter()
                 .any(|w| same_or_child(Path::new(&cwd), Path::new(w)))
             {
-                return None;
+                return Ok(None);
             }
             (id, cwd)
         }
@@ -327,8 +426,8 @@ fn prepare_candidate(
         .get(cand.engine)
         .and_then(|sessions| sessions.get(session_id.as_str()))
         .unwrap_or(&empty);
-    let summary = scan_summary_file(cand.engine, &cand.path, &accepted_set.hashes).ok()?;
-    Some(PreparedUpsert {
+    let summary = scan_summary_file(cand.engine, &cand.path, &accepted_set.hashes)?;
+    Ok(Some(PreparedUpsert {
         engine: cand.engine,
         session_id,
         workspace_path,
@@ -336,8 +435,9 @@ fn prepare_candidate(
         size,
         mtime_ms,
         accepted_signature: accepted_set.signature.clone(),
+        native_title_signature: native_title_signature(cand),
         summary,
-    })
+    }))
 }
 
 /// Drop Codex / DSH subagent sessions that were indexed as top-level chats.
@@ -635,14 +735,22 @@ fn prune_missing_file_sessions(
     let live: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
     // Short lock for the row read; all file probing happens outside the lock
     // so metadata I/O cannot stretch the write-side critical section.
-    let rows: Vec<(String, String, String)> = {
+    let rows: Vec<(String, String, String, String)> = {
         let conn = db.0.lock();
         let mut stmt = conn
-            .prepare("SELECT engine, session_id, file_path FROM sessions WHERE file_path <> ''")
+            .prepare(
+                "SELECT engine, session_id, file_path, workspace_path
+                 FROM sessions WHERE file_path <> ''",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -656,12 +764,22 @@ fn prune_missing_file_sessions(
     };
     let mut attached: HashMap<PathBuf, bool> = HashMap::new();
     let mut dead: Vec<(String, String)> = Vec::new();
-    for (engine, session_id, file_path) in rows {
+    for (engine, session_id, file_path, workspace_path) in rows {
         let path = PathBuf::from(&file_path);
         if live.contains(&path)
             || is_remote_path(&file_path)
             || super::split_opencode_db_path(&path).is_some()
         {
+            continue;
+        }
+        // A previous Qoder discovery build could persist a colliding bucket's
+        // file under the wrong workspace. The file still exists, so missing-
+        // file GC alone would never repair it. Delete only positive conflicts;
+        // unreadable/unknown cwd must not destroy an indexed custom title.
+        if matches!(engine.as_str(), "qoder" | "qoder-cn")
+            && qoder_transcript_conflicts_with_workspace(&path, Path::new(&workspace_path))
+        {
+            dead.push((engine, session_id));
             continue;
         }
         if definitely_missing(&path, &mut attached) {
@@ -696,7 +814,8 @@ fn upsert_rows(
     db: &crate::db::Db,
     rows: &[PreparedUpsert],
     tier1: &Tier1,
-    advance_markers: bool,
+    advance_signature: bool,
+    advance_title_version: bool,
 ) -> Result<(), String> {
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -707,8 +826,8 @@ fn upsert_rows(
         let created_at = row.summary.first_ts.or(Some(row.mtime_ms));
         let updated_at = row.summary.last_ts.or(Some(row.mtime_ms));
         tx.execute(
-            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title, preview, created_at, updated_at, message_count, accepted_frames_signature)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title, preview, created_at, updated_at, message_count, accepted_frames_signature, custom_title, native_title, native_title_signature)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULLIF(?13, ''),?13,CASE WHEN ?15 THEN '' ELSE ?14 END)
              ON CONFLICT(engine, session_id) DO UPDATE SET
                 workspace_path=excluded.workspace_path,
                 file_path=excluded.file_path,
@@ -719,6 +838,12 @@ fn upsert_rows(
                 created_at=COALESCE(sessions.created_at, excluded.created_at),
                 updated_at=excluded.updated_at,
                 message_count=excluded.message_count,
+                custom_title=CASE
+                    WHEN ?15 OR excluded.engine <> 'claude' OR sessions.native_title IS ?13 THEN sessions.custom_title
+                    WHEN sessions.native_title_signature = '' AND sessions.custom_title IS NOT NULL THEN sessions.custom_title
+                    ELSE NULLIF(?13, '') END,
+                native_title=CASE WHEN ?15 THEN sessions.native_title ELSE excluded.native_title END,
+                native_title_signature=CASE WHEN ?15 THEN sessions.native_title_signature ELSE excluded.native_title_signature END,
                 accepted_frames_signature=excluded.accepted_frames_signature",
             rusqlite::params![
                 row.engine,
@@ -733,23 +858,45 @@ fn upsert_rows(
                 updated_at,
                 row.summary.message_count,
                 row.accepted_signature,
+                row.summary.native_title,
+                row.native_title_signature,
+                row.summary.native_title_error.is_some(),
             ],
         )
         .map_err(|e| e.to_string())?;
+        if row.engine == "codex" && tier1.codex_imports.contains(&row.session_id) {
+            // The source stat didn't change. Let the regular indexer replace
+            // old message roles and remove superseded seqs after this commit.
+            tx.execute(
+                "DELETE FROM fts_state WHERE engine='codex' AND session_id=?1",
+                [&row.session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
-    if advance_markers {
+    if advance_signature {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES('stat_signature', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             rusqlite::params![tier1.signature],
         )
         .map_err(|e| e.to_string())?;
+    }
+    if advance_title_version {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES('title_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
+        if tier1.refresh_compactions {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [COMPACTION_VERSION],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -763,7 +910,7 @@ fn scan_inner(
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
     let workspaces = db.workspace_paths()?;
-    let candidates = gather_candidates(&workspaces);
+    let candidates = gather_candidates(&workspaces, db)?;
     let (accepted, accepted_signature) = db.accepted_internal_frame_index()?;
     let (stats, signature) = stat_all(&workspaces, &candidates, &accepted_signature);
     let Some(tier1) = tier1_gate(db, signature)? else {
@@ -782,7 +929,7 @@ fn scan_inner(
             reused: candidates.len(),
         });
     };
-    let (stat_keys, stale_paths) = prefetch_stat_keys(db, tier1.retitle_pending)?;
+    let (stat_keys, stale_paths) = prefetch_stat_keys(db, &tier1)?;
 
     // Phase A (lock-free): parse changed files, collect rows to upsert.
     let total = candidates.len();
@@ -797,6 +944,7 @@ fn scan_inner(
     let mut rows = Vec::new();
     let mut reused = 0usize;
     let mut retitle_complete = true;
+    let mut native_titles_complete = true;
     for (index, (cand, sig)) in candidates.iter().zip(stats.iter()).enumerate() {
         let processed = index + 1;
         if processed % step == 0 {
@@ -815,8 +963,20 @@ fn scan_inner(
             continue;
         };
         match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &accepted) {
-            Some(row) => rows.push(row),
-            None => {
+            Ok(Some(row)) => {
+                if let Some(error) = &row.summary.native_title_error {
+                    native_titles_complete = false;
+                    eprintln!("[scanner] {} title metadata failed; message summary retained: {error}", cand.engine);
+                }
+                rows.push(row);
+            }
+            Err(error) => {
+                if stale {
+                    retitle_complete = false;
+                }
+                eprintln!("[scanner] {} summary failed: {error}", cand.engine);
+            }
+            Ok(None) => {
                 if stale {
                     retitle_complete = false;
                 }
@@ -836,7 +996,8 @@ fn scan_inner(
         db,
         &rows,
         &tier1,
-        !tier1.retitle_pending || retitle_complete,
+        retitle_complete && native_titles_complete,
+        retitle_complete,
     )?;
     prune_missing_file_sessions(db, &candidates)?;
     prune_stale_sessions(db)?;
@@ -903,7 +1064,8 @@ pub(super) mod tests {
     /// `DSH_HOME` / `CODEX_HOME` 这类变量时，扫描会落到 scratch 之外的目录，看不到
     /// 测试布置的会话文件，于是同一套测试随环境变红、且只红在设过变量的机器上。
     /// 所以这些变量在 `set` 时一并摘掉、`drop` 时按原样恢复。
-    const ENGINE_HOME_KEYS: [&str; 6] = [
+    const ENGINE_HOME_KEYS: [&str; 7] = [
+        "ANTIGRAVITY_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "KIMI_HOME",
@@ -966,6 +1128,122 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_keeps_previous_project_when_latest_conversation_changes() {
+        let home = scratch_dir("agy-cache-advance");
+        let _guard = HomeGuard::set(&home);
+        let agy = crate::engine::agy::agy_home();
+        let cache = agy.join("cache/last_conversations.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);",
+            )
+            .unwrap();
+        let db_path = home.join("app.db");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        let project = r"D:\Projects\demo";
+        let extra = r"E:\Docs";
+        register_workspace(&db, "project", Path::new(project));
+        register_workspace(&db, "docs", Path::new(extra));
+        let add = |id: &str| {
+            index
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+                    [
+                        id,
+                        r#"["file:///E:/Docs/manual","file:///D:/Projects/demo"]"#,
+                    ],
+                )
+                .unwrap();
+            let file = agy.join("conversations").join(format!("{id}.db"));
+            rusqlite::Connection::open(file)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);
+                 INSERT INTO steps VALUES (0, 14, X'0A0A120870726F6A65637421');",
+                )
+                .unwrap();
+            std::fs::write(&cache, serde_json::json!({(project):id}).to_string()).unwrap();
+        };
+        let owners = |db: &crate::db::Db| {
+            let conn = db.read();
+            let mut stmt = conn.prepare(
+                "SELECT workspace_path FROM sessions WHERE engine='agy' AND message_count=1 ORDER BY session_id",
+            ).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        add("a");
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project]);
+        drop(db);
+        add("b");
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+
+        // Reproduce an older install with a real, but incorrect, cached owner.
+        std::fs::write(
+            &cache,
+            serde_json::json!({(extra):"a", (project):"b"}).to_string(),
+        )
+        .unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [extra, project]);
+        std::fs::write(&cache, serde_json::json!({(project):"b"}).to_string()).unwrap();
+        db.add_granted_root(r"E:\Docs\manual").unwrap();
+        db.add_granted_root(r"D:\").unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        assert_eq!(scan_with(&db, || {}).unwrap().reparsed, 0);
+
+        // The first GUI launch wins over conflicting summaries and later cache entries.
+        db.remember_agy_workspace("a", project).unwrap();
+        db.remember_agy_workspace("a", extra).unwrap();
+        drop(db);
+        std::fs::write(&cache, serde_json::json!({(extra):"a"}).to_string()).unwrap();
+        let db = crate::db::Db::open_at(&db_path).unwrap();
+        scan_with(&db, || {}).unwrap();
+        assert_eq!(owners(&db), [project, project]);
+        super::super::reader::delete_session_blocking(&db, "agy", "a").unwrap();
+        assert_eq!(owners(&db), [project]);
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(index);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_agy_owner_changes_scan_signature_without_file_changes() {
+        let home = scratch_dir("windows-agy-signature");
+        let path = home.join("session.db");
+        std::fs::write(&path, b"fixture").unwrap();
+        let workspaces = vec![r"D:\".to_string(), r"D:\Projects\demo".to_string()];
+        let mut candidate = Candidate {
+            engine: "agy",
+            path,
+            known_id: Some("session".to_string()),
+            known_workspace: Some(workspaces[0].clone()),
+        };
+
+        let (old_stats, old_signature) = stat_all(&workspaces, std::slice::from_ref(&candidate), "");
+        candidate.known_workspace = Some(workspaces[1].clone());
+        let (new_stats, new_signature) = stat_all(&workspaces, &[candidate], "");
+
+        assert_eq!(old_stats, new_stats);
+        assert_ne!(old_signature, new_signature);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     pub fn scratch_dir(tag: &str) -> PathBuf {
@@ -1325,7 +1603,7 @@ pub(super) mod tests {
         std::fs::write(&retry_path, "not a session\n").map_err(|e| e.to_string())?;
         let workspace_paths = vec![workspace.to_string_lossy().to_string()];
         let (_, malformed_signature) =
-            stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+            stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
         assert_ne!(malformed_signature, original_signature);
 
         let partial = scan_with(&db, || {})?;
@@ -1365,7 +1643,7 @@ pub(super) mod tests {
                 )
                 .map_err(|e| e.to_string())?;
             let (_, repaired_signature) =
-                stat_all(&workspace_paths, &gather_candidates(&workspace_paths), "");
+                stat_all(&workspace_paths, &gather_candidates(&workspace_paths, &db)?, "");
             assert_eq!(version, TITLE_VERSION);
             assert_eq!(signature, repaired_signature);
             assert_eq!(retry_title, "repaired title");
@@ -1621,6 +1899,55 @@ pub(super) mod tests {
             .map_err(|e| e.to_string())?
         };
         assert_eq!(title, "你好啊");
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn scan_distinguishes_empty_and_image_only_sessions_after_upgrade() -> Result<(), String> {
+        let home = scratch_dir("scan-empty-threads");
+        let workspace = home.join("ws");
+        let dir = home.join(".codex/sessions");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock().execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+            [workspace.to_string_lossy().as_ref()],
+        ).unwrap();
+        let write = |id: &str, part: Option<serde_json::Value>| {
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":workspace}});
+            let mut body = format!("{header}\n");
+            if let Some(part) = part {
+                let turn = serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user","content":[part]
+                }});
+                body.push_str(&format!("{turn}\n"));
+            }
+            std::fs::write(dir.join(format!("rollout-2026-09-06T21-52-11-{id}.jsonl")), body).unwrap();
+        };
+        write("empty", None);
+        write("picture", Some(serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,aGk="})));
+        write("text", Some(serde_json::json!({"type":"input_text","text":"hello"})));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 3);
+        let counts = || {
+            let conn = db.0.lock();
+            let mut query = conn.prepare("SELECT message_count FROM sessions ORDER BY session_id").unwrap();
+            query.query_map([], |r| r.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(counts(), [0, 1, 1]);
+        db.0.lock().execute_batch(
+            "UPDATE sessions SET message_count=0 WHERE session_id='picture';
+             UPDATE meta SET value='12' WHERE key='title_version';"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(counts(), [0, 1, 1]);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        write("empty", Some(serde_json::json!({"type":"input_text","text":"hello"})));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(counts(), [1, 1, 1]);
         drop(db);
         std::fs::remove_dir_all(&home).ok();
         Ok(())
@@ -2206,6 +2533,114 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn compaction_upgrade_refreshes_sidebar_and_search_only_for_affected_engines() -> Result<(), String> {
+        let home = scratch_dir("compaction-upgrade");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        for engine in ["pi", "omp"] {
+            let root = home.join(format!(".{engine}/agent/sessions/ws"));
+            std::fs::create_dir_all(&root).unwrap();
+            let header = serde_json::json!({"type":"session","id":engine,"cwd":workspace});
+            let compact = serde_json::json!({
+                "type":"compaction", "summary":"onlysummary", "timestamp":"2026-12-10T00:00:00Z"
+            });
+            std::fs::write(root.join("old.jsonl"), format!("{header}\n{compact}\n")).unwrap();
+        }
+        let path = write_codex_rollout(&codex, &workspace, "codex")?;
+        let header = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, header + r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ask"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"real answer"}]}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}
+{"type":"response_item","payload":{"type":"message","id":"msg2","role":"assistant","content":[{"type":"output_text","text":"historysummary"}],"internal_chat_message_metadata_passthrough":{"turn_id":"B"}}}
+{"type":"token_usage_record","payload":{"turn_id":"B","response_id":"r2"}}
+{"type":"compacted","payload":{"message":"preamble\nhistorysummary","replacement_history":[],"compaction_response_id":"r2","latest_token_usage_record":{"turn_id":"B","response_id":"r2"}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"B","item":{"type":"ContextCompaction","id":"c1"}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"B","last_agent_message":null}}
+"#).unwrap();
+        let dir = home.join(".claude/projects")
+            .join(crate::history::claude_encode_project_path(&workspace.to_string_lossy()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.jsonl"), r#"{"type":"user","message":{"content":"unchanged"}}"#).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 4);
+        assert_eq!(crate::history::search::index_pending(&db)?, 4);
+        // The files and stat signature stay put. Pi/OMP originally had no
+        // visible rows and Codex used the compaction body as a reply.
+        db.0.lock().execute_batch(
+            "DELETE FROM meta WHERE key='compaction_version';
+             UPDATE sessions SET message_count=0, updated_at=0 WHERE engine IN ('pi','omp');
+             DELETE FROM session_messages WHERE engine IN ('pi','omp');
+             UPDATE sessions SET preview='historysummary', custom_title='keep' WHERE engine='codex';
+             UPDATE session_messages SET role='assistant' WHERE engine='codex' AND seq=3;
+             UPDATE fts_state SET version=CASE WHEN engine='codex' THEN '2' ELSE '1' END;"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 3);
+        assert_eq!(crate::history::search::index_pending(&db)?, 3);
+        for engine in ["pi", "omp"] {
+            let meta = super::super::reader::session_meta_by_id(&db, engine, engine)?.unwrap();
+            assert_eq!(meta.message_count, 1);
+            assert_eq!(meta.updated_at, super::super::parse_ts_ms_str("2026-12-10T00:00:00Z"));
+        }
+        let meta = super::super::reader::session_meta_by_id(&db, "codex", "codex")?.unwrap();
+        assert_eq!(meta.preview, "real answer");
+        assert_eq!(meta.custom_title.as_deref(), Some("keep"));
+        for (term, n) in [("onlysummary", 2), ("historysummary", 1)] {
+            let page = crate::history::search::search(&db, term, None, None)?;
+            assert_eq!(page.hits.len(), n);
+            assert!(page.hits.iter().all(|hit| hit.role == "__compact_summary__"));
+        }
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_import_upgrade_refreshes_stale_summary_and_search_once() -> Result<(), String> {
+        let home = scratch_dir("codex-import-upgrade");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let file = write_codex_rollout(&codex, &workspace, "imported")?;
+        let native = write_codex_rollout(&codex, &workspace, "native")?;
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"build"}]}}"#;
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"external-import-turn-1\"}}\n");
+        text.push_str(prompt);
+        text.push_str(r#"
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[external_agent_tool_call: Bash]\ncommand: make\n[/external_agent_tool_call]"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[external_agent_tool_result]\nlog\n[/external_agent_tool_result]"}]}}
+"#);
+        std::fs::write(&file, text).unwrap();
+        std::fs::write(&native, format!("{}{prompt}\n{prompt}\n", std::fs::read_to_string(&native).unwrap())).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(crate::history::search::index_pending(&db)?, 2);
+        // v13 had an up-to-date stat stamp but indexed both envelopes as prose.
+        db.0.lock().execute_batch(
+            "UPDATE meta SET value='13' WHERE key='title_version';
+             UPDATE sessions SET message_count=3, preview='[external_agent_tool_result] log',
+                 custom_title='keep' WHERE session_id='imported';
+             UPDATE session_messages SET role='assistant', text='[external_agent_tool_call: Bash]'
+                 WHERE session_id='imported' AND seq=2;
+             INSERT INTO session_messages(engine, session_id, seq, role, text)
+                 VALUES('codex','imported',3,'assistant','[external_agent_tool_result] log');"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let (count, preview, custom, indexed): (i64, String, String, bool) = db.0.lock().query_row(
+            "SELECT message_count, preview, custom_title,
+                (SELECT count(*)=2 AND sum(role='tool' AND text='Bash')=1 FROM session_messages WHERE session_id='imported')
+             FROM sessions WHERE session_id='imported'", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!((count, preview, custom, indexed), (2, "".into(), "keep".into(), true));
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
     fn file_gc_runs_even_when_disk_is_unchanged() -> Result<(), String> {
         // A dead row left by an older version: its file vanished before this
         // build ever scanned, so no stat signature change will announce it.
@@ -2338,6 +2773,268 @@ pub(super) mod tests {
                 assert!(!storage_attached(&sessions, &mut verdicts));
             }
         }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    fn write_qoder_session(bucket: &Path, session_id: &str, cwd: &Path) {
+        std::fs::create_dir_all(bucket).unwrap();
+        std::fs::write(
+            bucket.join(format!("{session_id}.jsonl")),
+            format!("{}\n", qoder_user_line(session_id, cwd, "第一轮")),
+        )
+        .unwrap();
+    }
+
+    fn qoder_user_line(session_id: &str, cwd: &Path, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user",
+            "sessionId": session_id,
+            "cwd": cwd.to_string_lossy(),
+            "uuid": format!("{session_id}-{text}"),
+            "timestamp": "2026-11-01T00:00:00.000Z",
+            "message": { "role": "user", "content": text },
+        })
+    }
+
+    fn register_workspace(db: &crate::db::Db, id: &str, path: &Path) {
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?1)",
+                rusqlite::params![id, path.to_string_lossy()],
+            )
+            .unwrap();
+    }
+
+    fn qoder_session_workspace(db: &crate::db::Db, session_id: &str) -> Option<String> {
+        db.0.lock()
+            .query_row(
+                "SELECT workspace_path FROM sessions WHERE engine='qoder' AND session_id=?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    fn seed_qoder_row(
+        db: &crate::db::Db,
+        session_id: &str,
+        workspace: &Path,
+        transcript: &Path,
+        custom_title: &str,
+    ) {
+        let (size, mtime_ms) = stat_signature(transcript).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(
+                    engine, session_id, workspace_path, file_path, file_size,
+                    file_mtime_ms, custom_title
+                 ) VALUES('qoder', ?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    session_id,
+                    workspace.to_string_lossy(),
+                    transcript.to_string_lossy(),
+                    size,
+                    mtime_ms,
+                    custom_title,
+                ],
+            )
+            .unwrap();
+    }
+
+    /// 「前端」「后端」编码后是同一个目录，会话必须按转录本里的 cwd 归属。
+    #[test]
+    fn qoder_colliding_workspaces_keep_their_own_sessions() {
+        let home = scratch_dir("qoder-collision-both");
+        let _guard = HomeGuard::set(&home);
+        let frontend = home.join("项目").join("前端");
+        let backend = home.join("项目").join("后端");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&backend).unwrap();
+        let slug = super::super::claude_encode_project_path(&frontend.to_string_lossy());
+        assert_eq!(
+            slug,
+            super::super::claude_encode_project_path(&backend.to_string_lossy())
+        );
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "frontend-session", &frontend);
+        write_qoder_session(&bucket, "backend-session", &backend);
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &frontend);
+        register_workspace(&db, "w2", &backend);
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(
+            qoder_session_workspace(&db, "frontend-session").as_deref(),
+            Some(&*frontend.to_string_lossy())
+        );
+        assert_eq!(
+            qoder_session_workspace(&db, "backend-session").as_deref(),
+            Some(&*backend.to_string_lossy())
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 没有加入 CC GUI 的「后端」只在终端里用过，它的会话不能出现在「前端」名下。
+    #[test]
+    fn qoder_unregistered_neighbor_stays_out_of_workspace() {
+        let home = scratch_dir("qoder-collision-neighbor");
+        let _guard = HomeGuard::set(&home);
+        let frontend = home.join("项目").join("前端");
+        let backend = home.join("项目").join("后端");
+        std::fs::create_dir_all(&frontend).unwrap();
+        let slug = super::super::claude_encode_project_path(&frontend.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "backend-session", &backend);
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &frontend);
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(qoder_session_workspace(&db, "backend-session"), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 回归：`my-app` 的会话在基线上一直归属正确，加入 `my app` 后再聊一轮也不能跳走。
+    #[test]
+    fn qoder_new_turn_stays_in_its_workspace_after_colliding_add() {
+        let home = scratch_dir("qoder-collision-turn");
+        let _guard = HomeGuard::set(&home);
+        let dashed = home.join("my-app");
+        let spaced = home.join("my app");
+        std::fs::create_dir_all(&dashed).unwrap();
+        std::fs::create_dir_all(&spaced).unwrap();
+        let slug = super::super::claude_encode_project_path(&dashed.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "dashed-session", &dashed);
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &dashed);
+        scan_with(&db, || {}).unwrap();
+
+        register_workspace(&db, "w2", &spaced);
+        let transcript = bucket.join("dashed-session.jsonl");
+        let mut text = std::fs::read_to_string(&transcript).unwrap();
+        text.push_str(&format!(
+            "{}\n",
+            qoder_user_line("dashed-session", &dashed, "第二轮")
+        ));
+        std::fs::write(&transcript, text).unwrap();
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(
+            qoder_session_workspace(&db, "dashed-session").as_deref(),
+            Some(&*dashed.to_string_lossy())
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 有损 CLI 目录里的无 cwd 文件不能靠目录名猜归某一个碰撞工作区。
+    #[test]
+    fn qoder_unknown_cwd_is_not_guessed_from_cli_bucket() {
+        let home = scratch_dir("qoder-collision-unknown-cwd");
+        let _guard = HomeGuard::set(&home);
+        let frontend = home.join("项目").join("前端");
+        let backend = home.join("项目").join("后端");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&backend).unwrap();
+        let slug = super::super::claude_encode_project_path(&frontend.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join("unknown.jsonl"), "{}\n").unwrap();
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &frontend);
+        register_workspace(&db, "w2", &backend);
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(qoder_session_workspace(&db, "unknown"), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 旧构建已经写错工作区时，即使文件签名不变也必须重写归属并保留标题。
+    #[test]
+    fn qoder_unchanged_file_repairs_previous_workspace_attribution() {
+        let home = scratch_dir("qoder-repair-unchanged");
+        let _guard = HomeGuard::set(&home);
+        let frontend = home.join("项目").join("前端");
+        let backend = home.join("项目").join("后端");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&backend).unwrap();
+        let slug = super::super::claude_encode_project_path(&frontend.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "frontend-session", &frontend);
+        let transcript = bucket.join("frontend-session.jsonl");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &frontend);
+        register_workspace(&db, "w2", &backend);
+        seed_qoder_row(&db, "frontend-session", &backend, &transcript, "保留标题");
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(
+            qoder_session_workspace(&db, "frontend-session").as_deref(),
+            Some(&*frontend.to_string_lossy())
+        );
+        let title: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title FROM sessions WHERE engine='qoder' AND session_id='frontend-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "保留标题");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 实际工作区未注册时，已确认归属别处的旧行也不能继续挂在错误工作区。
+    #[test]
+    fn qoder_confirmed_old_misattribution_is_pruned() {
+        let home = scratch_dir("qoder-prune-misattributed");
+        let _guard = HomeGuard::set(&home);
+        let frontend = home.join("项目").join("前端");
+        let backend = home.join("项目").join("后端");
+        std::fs::create_dir_all(&frontend).unwrap();
+        let slug = super::super::claude_encode_project_path(&frontend.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "backend-session", &backend);
+        let transcript = bucket.join("backend-session.jsonl");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &frontend);
+        seed_qoder_row(&db, "backend-session", &frontend, &transcript, "旧标题");
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(qoder_session_workspace(&db, "backend-session"), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 工作区符号链接的目标暂时脱盘时，路径别名差异不能触发破坏性清理。
+    #[cfg(unix)]
+    #[test]
+    fn qoder_detached_workspace_alias_keeps_indexed_metadata() {
+        let home = scratch_dir("qoder-detached-alias");
+        let _guard = HomeGuard::set(&home);
+        let target = home.join("detached-target");
+        let workspace = home.join("workspace-link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &workspace).unwrap();
+        let slug = super::super::claude_encode_project_path(&target.to_string_lossy());
+        let bucket = home.join(".qoder").join("projects").join(&slug);
+        write_qoder_session(&bucket, "detached-session", &target);
+        let transcript = bucket.join("detached-session.jsonl");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        register_workspace(&db, "w1", &workspace);
+        seed_qoder_row(&db, "detached-session", &workspace, &transcript, "保留标题");
+        std::fs::remove_dir_all(&target).unwrap();
+
+        scan_with(&db, || {}).unwrap();
+
+        assert_eq!(
+            qoder_session_workspace(&db, "detached-session").as_deref(),
+            Some(&*workspace.to_string_lossy())
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 }

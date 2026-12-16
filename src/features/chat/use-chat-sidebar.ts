@@ -9,15 +9,28 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { copyText } from "@/lib/clipboard";
-import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
+import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
+import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
+import { claudeResumeCommand } from "./claude-resume-command";
 import { dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
+import { sessionFromThreadId } from "./split/store";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
+
+/** Absolute path of the file holding a session's history. Remote rows give
+ *  the path inside their environment; OpenCode db rows carry a virtual
+ *  `<db>\u001f<sessionId>` address (Rust `opencode_db_session_path`) whose
+ *  real file is the shared database. */
+export function sessionFileLocation(session: SessionMeta): string {
+  if (session.remote) return session.remotePath ?? "";
+  return session.filePath.split("\u001f")[0] ?? "";
+}
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -101,13 +114,53 @@ export function useChatSidebar({
     };
   }, [visibleWorkspaces]);
 
+  // Sidebar repos only render pending (sessionId === null) tabs from openTabs.
+  // Key them by a primitive string so opening, reordering, or switching real
+  // session tabs never invalidates the sidebar's repo/session tree memo.
+  const draftTabsKey = useMemo(
+    () =>
+      openTabs
+        .filter((tab) => tab.sessionId === null)
+        .map((tab) => `${tab.engine}\0${tab.workspacePath}`)
+        .join("\n"),
+    [openTabs],
+  );
+  const draftTabs = useMemo(
+    () =>
+      draftTabsKey
+        ? draftTabsKey.split("\n").map((entry) => {
+            const sep = entry.indexOf("\0");
+            return { engine: entry.slice(0, sep), workspacePath: entry.slice(sep + 1) };
+          })
+        : [],
+    [draftTabsKey],
+  );
+  // A scan can see just the transcript header before the first turn lands.
+  // Remote sources don't report counts. Keep named forks and pinned entries.
+  const emptyKeys = useMemo(() => new Set(
+    sessions
+      .filter((s) => !s.remote && s.messageCount === 0 && !s.pinned && !sessionTitle(s, "") && !s.preview?.trim())
+      .map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)),
+  ), [sessions]);
+  // Check only cached conversations on stream updates. Changes to the message
+  // text must not invalidate the whole sidebar.
+  const populatedKeys = useChatStore(useShallow((state) =>
+    emptyKeys.size === 0 ? [] : Object.keys(state.bySession).filter(
+      (key) => emptyKeys.has(key) && state.bySession[key].messages.length > 0,
+    ),
+  ));
   const repos: AiChatRepo[] = useMemo(() => {
     const groups = sortedWorkspaceGroups(workspaceGroups);
     const groupIds = new Set(groups.map((group) => group.id));
     const firstWorkspace = parentWorkspaces.find((w) => !w.groupId || !groupIds.has(w.groupId))
       ?? groups.map((group) => parentWorkspaces.find((w) => w.groupId === group.id)).find(Boolean)
       ?? parentWorkspaces[0];
-    const sorted = [...sessions].sort((a, b) => {
+    const untitled = t("chat.untitledSession");
+    const hidden = new Set(emptyKeys);
+    for (const key of populatedKeys) hidden.delete(key);
+    const sorted = sessions.filter((s, i) =>
+      threadStreaming[i] || threadRetrying[i] || !hidden.has(sessionKey(s.engine, s.sessionId, s.workspacePath)),
+    ).sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     });
@@ -137,8 +190,8 @@ export function useChatSidebar({
         worktree: meta ? { branch: meta.branch, prNumber: meta.prNumber ?? undefined } : undefined,
         worktrees: children?.map((c) => buildRepo(c, false)),
         threads: [
-          ...openTabs.flatMap((tab) => {
-            if (tab.sessionId !== null || tab.workspacePath !== w.path) return [];
+          ...draftTabs.flatMap((tab) => {
+            if (tab.workspacePath !== w.path) return [];
             return [
               {
                 id: sessionKey(tab.engine, null, tab.workspacePath),
@@ -154,7 +207,7 @@ export function useChatSidebar({
             return [
               {
                 id: `${s.engine}/${s.sessionId}`,
-                label: s.customTitle || s.title || s.sessionId.slice(0, 8),
+                label: sessionTitle(s, untitled),
                 engine: s.engine,
                 time: relativeTime(s.updatedAt),
                 pinned: s.pinned,
@@ -168,7 +221,7 @@ export function useChatSidebar({
       };
     };
     return parentWorkspaces.map((w) => buildRepo(w, w.id === firstWorkspace?.id));
-  }, [parentWorkspaces, childrenByParent, workspaceGroups, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
+  }, [parentWorkspaces, childrenByParent, workspaceGroups, workspaceAliases, sessions, emptyKeys, populatedKeys, draftTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -241,17 +294,15 @@ export function useChatSidebar({
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id);
-      if (session) {
+      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
+        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
+      if (!session) return;
+      if (session.sessionId === null) {
+        focusTab(session.engine, null, session.workspacePath);
+      } else {
         void selectSession(session.engine, session.sessionId, session.workspacePath);
-        collapseSidebarOnMobile();
-        return;
       }
-      const draft = parseDraftSessionKey(id);
-      if (draft) {
-        focusTab(draft.engine, null, draft.workspacePath);
-        collapseSidebarOnMobile();
-      }
+      collapseSidebarOnMobile();
     },
     [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
   );
@@ -264,6 +315,23 @@ export function useChatSidebar({
           void pinSession(session.engine, session.sessionId, !session.pinned);
         } else if (action === "rename") {
           setDialog({ kind: "rename", session });
+        } else if (action === "copyClaudeResume") {
+          const command = claudeResumeCommand(session.engine, session.sessionId);
+          if (command) {
+            void copyText(command).then((copied) => {
+              if (!copied) useChatStore.setState({ actionError: t("chat.copyClaudeResumeFailed") });
+            });
+          }
+        } else if (action === "copyPath") {
+          void copyText(sessionFileLocation(session));
+        } else if (action === "reveal") {
+          if (session.remote) {
+            useChatStore.setState({ actionError: t("chat.sessionRevealRemote") });
+            return;
+          }
+          ipc.revealInFileManager(sessionFileLocation(session)).catch((error: unknown) => {
+            useChatStore.setState({ actionError: t("chat.sessionRevealFailed", { error: errorText(error) }) });
+          });
         } else if (action === "edit") {
           if (session.engine === "agy") return;
           const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
@@ -371,8 +439,8 @@ export function useChatSidebar({
     // （worktree/store.ts: refreshWorkspaces().then(startNewChat)）。
     const targetPath = workspace?.path ?? (await handleAddWorkspace());
     if (!targetPath) return;
-    dismissCenterSurfaces();
-    startNewChat(targetPath);
+    // Surfaces clear only once the chat opens; cancelling the engine dialog keeps them.
+    startNewChat(targetPath, undefined, dismissCenterSurfaces);
     // 中心面可能刚从别处（插件中心/浏览器）切回来，那时直接 focus() 会被
     // 浏览器忽略（隐藏元素），交给等可见的助手。
     focusComposerWhenVisible(composerInputRef);
@@ -385,8 +453,7 @@ export function useChatSidebar({
     (workspaceId: string) => {
       const workspace = workspaces.find((w) => w.id === workspaceId);
       if (!workspace) return;
-      dismissCenterSurfaces();
-      startNewChat(workspace.path);
+      startNewChat(workspace.path, undefined, dismissCenterSurfaces);
       focusComposerWhenVisible(composerInputRef);
       collapseSidebarOnMobile();
     },

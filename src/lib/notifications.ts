@@ -5,13 +5,14 @@ import {
   requestPermission,
   onAction,
 } from "@tauri-apps/plugin-notification";
-import { isWeb } from "./platform";
+import { IS_WINDOWS, isWeb } from "./platform";
 import { ipc, type AppSettings } from "./ipc";
 import { sessionKey, useChatStore } from "@/features/chat/store";
 import { useSplitStore } from "@/features/chat/split/store";
 import { listPanes } from "@/features/chat/split/tree";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import i18n from "./i18n";
+import { sessionTitle } from "./session-title";
 
 /**
  * 缓存的通知设置：在会话事件中避免每次都异步等待 IPC，
@@ -115,6 +116,7 @@ export const initializeNotifications = initNotificationActions;
  */
 export async function getNotificationPreferences(): Promise<{
   enabled: boolean;
+  soundEnabled: boolean;
   onCompletion: boolean;
   onQuestion: boolean;
   onInterrupted: boolean;
@@ -129,6 +131,7 @@ export async function getNotificationPreferences(): Promise<{
       // authoritative — the next event retries the IPC instead.
       return {
         enabled: true,
+        soundEnabled: false,
         onCompletion: true,
         onQuestion: true,
         onInterrupted: true,
@@ -139,6 +142,7 @@ export async function getNotificationPreferences(): Promise<{
   }
   return {
     enabled: cachedSettings.notificationsEnabled ?? true,
+    soundEnabled: cachedSettings.notificationSoundEnabled ?? false,
     onCompletion: cachedSettings.notifyOnCompletion ?? true,
     onQuestion: cachedSettings.notifyOnQuestion ?? true,
     onInterrupted: cachedSettings.notifyOnInterrupted ?? true,
@@ -253,7 +257,7 @@ export async function isSessionUnfocused(key: string): Promise<boolean> {
 
 /**
  * 解析会话 key 对应的显示标题，与页签条（use-chat-tabs.ts）同一规则：
- * 按引擎 + 会话 id 找索引元数据，取 `customTitle || title || 新对话`。
+ * 已入索引但缺标题时显示「未命名会话」，尚未入索引时显示「新对话」。
  * A first turn settles before rescanSessions has indexed the chat, so the
  * fallback is the tab's own "new chat" label, not a fragment of the id.
  */
@@ -265,7 +269,7 @@ export function getSessionDisplayTitle(key: string): string {
       ? sessions.find((s) => s.engine === tab.engine && s.sessionId === tab.sessionId)
       : undefined
     : sessions.find((s) => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
-  return meta?.customTitle || meta?.title || i18n.t("chat.newChat");
+  return meta ? sessionTitle(meta, i18n.t("chat.untitledSession")) : i18n.t("chat.newChat");
 }
 
 /**
@@ -365,6 +369,7 @@ export async function sendOSNotification(options: SendSystemNotificationOptions)
         id: notifId,
         title: options.title,
         body: options.body,
+        ...(IS_WINDOWS && prefs.soundEnabled ? { sound: "Default" } : {}),
         extra: options.sessionKey ? { sessionKey: options.sessionKey } : undefined,
       },
     });

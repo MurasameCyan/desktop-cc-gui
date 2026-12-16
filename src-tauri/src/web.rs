@@ -3,9 +3,9 @@
 //! same UI can run in a phone browser against the desktop backend.
 //!
 //! Security model: the bridge exposes terminal shells and file read/write, so
-//! every start generates a fresh random token; the WS handshake and the /file
-//! route reject anything without it. The token rides in the URL (?token=…)
-//! because <img> tags cannot set auth headers.
+//! the persisted token must be available before it starts; the WS handshake
+//! and the /file route reject anything without it. The token rides in the URL
+//! (?token=…) because <img> tags cannot set auth headers.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -40,13 +40,9 @@ pub struct WebAccessState {
 }
 
 impl WebAccessState {
-    /// Where the relay should dial (127.0.0.1:<port>) and the token its
-    /// public URL carries, when the bridge is running.
-    pub fn bridge_target(&self) -> Option<(u16, String)> {
-        self.inner
-            .lock()
-            .as_ref()
-            .map(|running| (running.info.port, running.info.token.clone()))
+    /// Current loopback port for new relay streams; never cache across starts.
+    pub fn bridge_port(&self) -> Option<u16> {
+        self.inner.lock().as_ref().map(|running| running.info.port)
     }
 
     fn take_if_token(&self, token: &str) -> Option<Running> {
@@ -256,6 +252,24 @@ pub async fn web_access_start(app: tauri::AppHandle) -> Result<WebAccessInfo, St
         .map(|(info, _created)| info)
 }
 
+/// Token creation and rotation share the same locked read-modify-write as
+/// other dedicated settings commands. A rejected write must not publish a
+/// transient credential; a committed warning must not discard a durable one.
+fn web_access_settings(rotate_token: bool) -> Result<(crate::settings::AppSettings, bool), String> {
+    let _guard = crate::settings::settings_write_lock();
+    let mut settings = crate::settings::read_settings()?;
+    if !rotate_token
+        && settings.web_access_token.as_ref().is_some_and(|token| !token.trim().is_empty())
+    {
+        return Ok((settings, false));
+    }
+    settings.web_access_token = Some(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+    if let Some(warning) = crate::settings::persist_settings_committed(&mut settings)? {
+        eprintln!("[web] token committed with warning: {warning}");
+    }
+    Ok((settings, true))
+}
+
 /// Ensure the bridge exists and report whether this invocation published it.
 /// The ownership bit lets callers roll back only their own newly-created
 /// bridge when a later operation fails.
@@ -265,16 +279,11 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
         return Ok((running.info.clone(), false));
     }
 
-    let settings = crate::settings::get_app_settings().unwrap_or_default();
-    let token = if let Some(custom_token) = settings.web_access_token.as_ref().filter(|t| !t.trim().is_empty()).cloned() {
-        custom_token
-    } else {
-        let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let mut new_settings = settings.clone();
-        new_settings.web_access_token = Some(generated.clone());
-        let _ = crate::settings::update_app_settings(app.clone(), new_settings);
-        generated
-    };
+    let (mut settings, token_changed) = web_access_settings(false)?;
+    if token_changed {
+        crate::settings::announce_settings(&app);
+    }
+    let token = settings.web_access_token.take().expect("persisted web access token");
 
     // Lagging receivers drop events rather than back-pressuring the app.
     let (events_tx, _) = broadcast::channel::<String>(512);
@@ -393,11 +402,9 @@ pub fn web_access_available_ips() -> Vec<LanIpEntry> {
 
 #[tauri::command]
 pub fn web_access_rotate_token(app: tauri::AppHandle) -> Result<String, String> {
-    let new_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let mut settings = crate::settings::get_app_settings()?;
-    settings.web_access_token = Some(new_token.clone());
-    crate::settings::update_app_settings(app, settings)?;
-    Ok(new_token)
+    let (settings, _) = web_access_settings(true)?;
+    crate::settings::announce_settings(&app);
+    Ok(settings.web_access_token.expect("persisted web access token"))
 }
 
 // ==================== Device gate ====================
@@ -914,7 +921,7 @@ pub(crate) fn content_type(path: &str) -> &'static str {
     }
 }
 
-// ==================== /file (mirrors the Tauri asset protocol scope) ====================
+// ==================== /file (authorized preview images) ====================
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -939,10 +946,30 @@ async fn file_handler(
     if token_required(&headers, peer) && supplied != &*ctx.token {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match read_scoped_file(Path::new(&q.path)) {
-        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+    let db = ctx.app.state::<crate::AppState>().db.clone();
+    // The read touches the database and the disk; keep it off the async workers.
+    let read = tokio::task::spawn_blocking(move || {
+        read_scoped_file(Path::new(&q.path), &db)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((bytes, mime)) = read else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .body(axum::body::Body::from(bytes))
+        .expect("image response");
+    // Same headers as the desktop protocol: `nosniff`, `no-store` and, for
+    // SVG, the CSP that blocks script when the URL is opened directly.
+    for (name, value) in crate::files::image_response_headers(mime) {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(name),
+            axum::http::HeaderValue::from_static(value),
+        );
     }
+    response
 }
 
 async fn plugin_asset_handler(
@@ -968,43 +995,14 @@ async fn plugin_asset_handler(
     crate::plugins::asset_protocol::handle(&method, &path, uri.query(), &prefix).await.map(axum::body::Body::from)
 }
 
-/// Same scope as tauri.conf.json's assetProtocol: everything under $HOME
-/// except the credential/app-data dirs. Canonicalized first so symlinks and
-/// `..` cannot escape.
-fn read_scoped_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
-    read_scoped_file_with_home(path, &dirs::home_dir()?)
-}
-
-fn read_scoped_file_with_home(path: &Path, home: &Path) -> Option<(Vec<u8>, &'static str)> {
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let canon = std::fs::canonicalize(path).ok()?;
-    if !canon.is_file() {
-        return None;
-    }
-    let home = std::fs::canonicalize(home).ok()?;
-    if !canon.starts_with(&home) {
-        return None;
-    }
-    // Portable mode can move the app home away from ~/.ccgui-next, and the
-    // static deny list below (mirroring tauri.conf.json's assetProtocol
-    // scope) only knows that one name — refuse the resolved app_home() too
-    // so plugins.json, provider API keys, and session history never leak.
-    let app_home = crate::paths::canonicalize_lenient(&crate::paths::app_home()).ok()?;
-    if crate::paths::path_is_within(&canon, &app_home) {
-        return None;
-    }
-    crate::paths::RelayToolsBoundary::new().ok()?.ensure_path(&canon).ok()?;
-    for denied in [".ssh", ".aws", ".gnupg", ".ccgui-next"] {
-        if canon.starts_with(home.join(denied)) {
-            return None;
-        }
-    }
-    if std::fs::metadata(&canon).ok()?.len() > MAX_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&canon).ok()?;
-    let mime = content_type(&canon.to_string_lossy());
-    Some((bytes, mime))
+/// Preview images for the Markdown surface — the same reader the desktop
+/// `ccgui-asset` protocol uses, so a file is served or refused identically in
+/// both modes. `files::read_scoped_image` canonicalizes the request and the
+/// boundary roots, denies first, re-reads the grants on every call, and answers
+/// only for image types: nothing here can hand a page (or any other document)
+/// to a browser sitting on the web app's own origin.
+fn read_scoped_file(path: &Path, db: &crate::db::Db) -> Option<(Vec<u8>, &'static str)> {
+    crate::files::read_scoped_image(path, db)
 }
 
 // ==================== Misc ====================
@@ -1286,24 +1284,103 @@ pub fn available_lan_ips() -> Vec<LanIpEntry> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn scoped_files_deny_a_canonical_portable_home_but_serve_its_sibling() {
-        let scratch = crate::plugins::test_support::Scratch::new();
-        let profile = scratch.path("profile");
-        let app_home = profile.join("portable-data");
-        let secret = app_home.join("relay-tools/.auth-fixture/default.toml");
-        let ordinary = profile.join("ordinary.txt");
-        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
-        std::fs::write(&secret, b"fake-oauth-token").unwrap();
-        std::fs::write(&ordinary, b"ordinary").unwrap();
-        let alias = scratch.path("app-home-alias");
-        if !crate::plugins::test_support::create_dir_link(&alias, &app_home) {
-            return;
+    struct SettingsHome {
+        dir: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+        _guard: parking_lot::MutexGuard<'static, ()>,
+    }
+
+    impl SettingsHome {
+        fn new() -> Self {
+            let guard = crate::paths::HOME_ENV_LOCK.lock();
+            let dir = std::env::temp_dir().join(format!("ccgui-web-token-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join(".ccgui-next")).unwrap();
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", &dir);
+            Self { dir, previous, _guard: guard }
         }
-        crate::paths::with_test_app_home(&alias, || {
-            assert!(read_scoped_file_with_home(&secret, &profile).is_none());
-            assert_eq!(read_scoped_file_with_home(&ordinary, &profile).unwrap().0, b"ordinary");
-        });
+
+        fn settings_path(&self) -> std::path::PathBuf {
+            self.dir.join(".ccgui-next/settings.json")
+        }
+    }
+
+    impl Drop for SettingsHome {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn token_initialization_leaves_unreadable_settings_untouched() {
+        let home = SettingsHome::new();
+        let damaged = r#"{"theme":"dark","webAccessToken":"#;
+        std::fs::write(home.settings_path(), damaged).unwrap();
+
+        assert!(web_access_settings(false).is_err());
+        assert_eq!(std::fs::read_to_string(home.settings_path()).unwrap(), damaged);
+    }
+
+    #[test]
+    fn token_initialization_and_rotation_preserve_other_settings() {
+        let home = SettingsHome::new();
+        std::fs::write(home.settings_path(), r#"{"theme":"dark","customExtra":{"keep":true}}"#).unwrap();
+
+        let (first, changed) = web_access_settings(false).unwrap();
+        assert!(changed);
+        let first_token = first.web_access_token.unwrap();
+        let persisted = std::fs::read_to_string(home.settings_path()).unwrap();
+        let (reused, changed) = web_access_settings(false).unwrap();
+        assert!(!changed);
+        assert_eq!(reused.web_access_token.as_ref(), Some(&first_token));
+        assert_eq!(std::fs::read_to_string(home.settings_path()).unwrap(), persisted);
+
+        let (rotated, changed) = web_access_settings(true).unwrap();
+        assert!(changed);
+        assert_ne!(rotated.web_access_token.as_ref(), Some(&first_token));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.settings_path()).unwrap()).unwrap();
+        assert_eq!(saved["webAccessToken"].as_str(), rotated.web_access_token.as_deref());
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["customExtra"]["keep"], true);
+    }
+
+    #[test]
+    fn token_initialization_propagates_precommit_failure() {
+        let home = SettingsHome::new();
+        let invalid = r#"{"theme":"dark","ompOpenaiServiceTier":"invalid"}"#;
+        std::fs::write(home.settings_path(), invalid).unwrap();
+
+        assert!(web_access_settings(false).is_err());
+        assert_eq!(std::fs::read_to_string(home.settings_path()).unwrap(), invalid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn token_initialization_propagates_file_write_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = SettingsHome::new();
+        let original = r#"{"theme":"dark"}"#;
+        std::fs::write(home.settings_path(), original).unwrap();
+        // Permit reads but deny replacement of the destination file.
+        let _file = std::fs::OpenOptions::new().read(true).share_mode(1)
+            .open(home.settings_path()).unwrap();
+
+        assert!(web_access_settings(false).is_err());
+        assert_eq!(std::fs::read_to_string(home.settings_path()).unwrap(), original);
+    }
+
+    #[test]
+    fn token_initialization_keeps_a_committed_token_despite_apply_warnings() {
+        let home = SettingsHome::new();
+        std::fs::write(home.settings_path(), r#"{"claudeBin":"/missing/ccgui-test-binary"}"#).unwrap();
+
+        let (settings, changed) = web_access_settings(false).unwrap();
+        assert!(changed);
+        assert_eq!(crate::settings::read_settings().unwrap().web_access_token, settings.web_access_token);
     }
 
     fn device(approved_at: Option<i64>) -> WebDevice {
@@ -1335,9 +1412,9 @@ mod tests {
 
         *state.inner.lock() = Some(running("new-owner"));
         assert!(state.take_if_token("old-owner").is_none());
-        assert_eq!(state.bridge_target().unwrap().1, "new-owner");
+        assert_eq!(state.bridge_port(), Some(1420));
         assert!(state.take_if_token("new-owner").is_some());
-        assert!(state.bridge_target().is_none());
+        assert!(state.bridge_port().is_none());
     }
 
     #[tokio::test]
@@ -1359,7 +1436,7 @@ mod tests {
         let contender_state = Arc::clone(&state);
         let contender = tokio::spawn(async move {
             let _transition = contender_state.lock_transition().await;
-            contender_state.bridge_target()
+            contender_state.bridge_port()
         });
 
         tokio::task::yield_now().await;
@@ -1474,5 +1551,259 @@ mod tests {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// The maintainer's example: `$HOME` on C:, `D:\proj` added as a
+    /// workspace, its README references `./pic.png`. The web `/file` route is
+    /// the actual reader in web-access mode, so the test asserts the bytes and
+    /// MIME it returns — a URL can be right while the request is refused, which
+    /// is exactly how the earlier URL-only tests stayed green (#1502 review).
+    #[test]
+    fn file_route_serves_images_from_workspaces_outside_home() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let home = SettingsHome::new();
+        let scratch = std::env::temp_dir().join(format!("ccgui-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let workspace = scratch.join("proj");
+        let outsider = scratch.join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outsider).unwrap();
+        std::fs::write(workspace.join("README.md"), "![示意图](./pic.png)\n").unwrap();
+        std::fs::write(workspace.join("pic.png"), png).unwrap();
+        std::fs::write(outsider.join("pic.png"), png).unwrap();
+
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'proj')",
+                rusqlite::params![workspace.to_string_lossy().to_string()],
+            )
+            .unwrap();
+
+        let served = read_scoped_file(&workspace.join("pic.png"), &db)
+            .expect("a registered workspace image outside $HOME must be served");
+        assert_eq!(served.0, png);
+        assert_eq!(served.1, "image/png");
+
+        // The old boundary still holds: $HOME serves, credential dirs and
+        // the app home never do, and an unauthorized sibling tree stays out.
+        let home_png = home.dir.join("home-pic.png");
+        std::fs::write(&home_png, png).unwrap();
+        assert!(read_scoped_file(&home_png, &db).is_some());
+        std::fs::create_dir_all(home.dir.join(".ssh")).unwrap();
+        std::fs::write(home.dir.join(".ssh").join("key.png"), png).unwrap();
+        assert!(read_scoped_file(&home.dir.join(".ssh").join("key.png"), &db).is_none());
+        std::fs::create_dir_all(home.dir.join(".ccgui-next").join("attachments")).unwrap();
+        let secret = home.dir.join(".ccgui-next").join("attachments").join("shot.png");
+        std::fs::write(&secret, png).unwrap();
+        assert!(read_scoped_file(&secret, &db).is_none());
+        assert!(read_scoped_file(&outsider.join("pic.png"), &db).is_none());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Directory link for the alias cases (`$HOME` spelled one way, canonically
+    /// another) and for the app-home-inside-a-grant case. Windows needs either
+    /// Developer Mode or the symlink privilege; a host that refuses is reported
+    /// instead of leaving a case that silently proves nothing.
+    fn directory_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+    }
+
+    /// The `/file` route used to return whatever sat in an authorized tree, so a
+    /// script-free `sample.html` next to a granted image came back as
+    /// `text/html` on the web app's *own* origin: no script in the file needed
+    /// to matter, the page was simply same-origin with CC GUI. The preview
+    /// surface only ever asks for images, so everything else is refused.
+    #[test]
+    fn file_route_refuses_pages_from_granted_roots() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-pages");
+        let grant = scratch.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        std::fs::write(grant.join("sample.html"), "<h1>no script here</h1>\n").unwrap();
+        std::fs::write(grant.join("pic.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        assert!(
+            read_scoped_file(&grant.join("sample.html"), &db).is_none(),
+            "a granted page must not be served from the web app's origin"
+        );
+        assert!(read_scoped_file(&grant.join("pic.png"), &db).is_some());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The web reader shares `files::read_scoped_image`, so the same hole the
+    /// desktop protocol had shows up here: a `pic.png` symlink to a text file
+    /// used to come back as 200 `image/png` with the text bytes. The target's
+    /// own type decides now, and a link out of the granted tree stays out.
+    #[test]
+    fn file_route_judges_a_link_by_its_target() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-link");
+        let grant = scratch.join("grant");
+        let outsider = scratch.join("other");
+        std::fs::create_dir_all(&grant).unwrap();
+        std::fs::create_dir_all(&outsider).unwrap();
+        std::fs::write(grant.join("pic.png"), PNG).unwrap();
+        std::fs::write(grant.join("note.txt"), "plain text, not an image").unwrap();
+        std::fs::write(outsider.join("secret.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        if !file_link(&grant.join("pic.png"), &grant.join("alias.png"))
+            || !file_link(&grant.join("note.txt"), &grant.join("text.png"))
+            || !file_link(&outsider.join("secret.png"), &grant.join("away.png"))
+        {
+            eprintln!("skipped: this host does not allow file symlinks");
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        }
+
+        let alias = read_scoped_file(&grant.join("alias.png"), &db).expect("a linked image still serves");
+        assert_eq!(alias.0, PNG);
+        assert_eq!(alias.1, "image/png");
+        assert!(
+            read_scoped_file(&grant.join("text.png"), &db).is_none(),
+            "a link to text must not be served as an image"
+        );
+        assert!(
+            read_scoped_file(&grant.join("away.png"), &db).is_none(),
+            "a link out of the granted tree must stay out"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Windows needs Developer Mode or the symlink privilege; a host that
+    /// refuses is reported by the caller instead of proving nothing.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    /// macOS hands out `/var/...` for `$HOME` while the canonical path is
+    /// `/private/var/...`. The request path was canonicalized but `$HOME` was
+    /// not, so an ordinary home image was refused — the failure the reviewer
+    /// saw when `web.rs:1606` ran on its own. Both sides are canonical now.
+    #[test]
+    fn file_route_compares_the_canonical_home_not_its_configured_spelling() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-alias");
+        let real_home = scratch.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::write(real_home.join("pic.png"), PNG).unwrap();
+        let link_home = scratch.join("home-link");
+        assert!(
+            directory_link(&real_home, &link_home),
+            "this host cannot create a directory link, so the alias case cannot run"
+        );
+        // HOME still points at the link (the guard in `_home` is what restores it).
+        std::env::set_var("HOME", &link_home);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+
+        // The file commands canonicalize what the webview asks for, so the
+        // request names the real directory while `$HOME` names the link.
+        assert!(
+            read_scoped_file(&real_home.join("pic.png"), &db).is_some(),
+            "a home image reached through the canonical path must still be served"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A workspace registered from another host (`meta.wsl`) names a directory
+    /// on *that* host. The same spelling exists here, and the record used to
+    /// authorize it, so `/file` served local images out of a folder the user
+    /// never granted. Granting the local directory explicitly still works, and
+    /// revoking it takes the access away again.
+    #[test]
+    fn file_route_ignores_remote_workspace_records() {
+        let _home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-remote");
+        let local = scratch.join("proj");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("pic.png"), PNG).unwrap();
+        let pic = local.join("pic.png");
+
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name, meta) VALUES('w1', ?1, 'proj', ?2)",
+                rusqlite::params![
+                    local.to_string_lossy().to_string(),
+                    r#"{"wsl":{"hostId":"h1","distro":"Ubuntu"}}"#
+                ],
+            )
+            .unwrap();
+
+        assert!(
+            read_scoped_file(&pic, &db).is_none(),
+            "远程工作区记录不能授权本机同名目录"
+        );
+        db.add_granted_root(&local.to_string_lossy()).unwrap();
+        assert!(
+            read_scoped_file(&pic, &db).is_some(),
+            "另行授予本地目录权限后应可读"
+        );
+        db.remove_granted_root(&local.to_string_lossy()).unwrap();
+        assert!(
+            read_scoped_file(&pic, &db).is_none(),
+            "撤销本地权限后应再次拒绝"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The app data dir can be a directory link into a granted tree (or a
+    /// portable `appHome` can live under one). Comparing the configured
+    /// spelling of the app home missed it entirely; deny roots are canonical and
+    /// checked before any allow root, so the real directory stays refused.
+    #[test]
+    fn file_route_refuses_the_app_home_reached_through_a_link() {
+        let home = SettingsHome::new();
+        let scratch = scratch_dir("ccgui-scope-apphome");
+        let grant = scratch.join("grant");
+        let appdata = grant.join("ccgui-data");
+        std::fs::create_dir_all(&appdata).unwrap();
+        std::fs::write(appdata.join("banner.png"), PNG).unwrap();
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        db.add_granted_root(&grant.to_string_lossy()).unwrap();
+
+        std::fs::remove_dir_all(home.dir.join(".ccgui-next")).unwrap();
+        assert!(
+            directory_link(&appdata, &home.dir.join(".ccgui-next")),
+            "this host cannot create a directory link, so the app-home case cannot run"
+        );
+
+        assert!(
+            read_scoped_file(&appdata.join("banner.png"), &db).is_none(),
+            "the app home stays denied even when its real directory is under a granted root"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

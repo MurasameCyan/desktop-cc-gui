@@ -1,5 +1,5 @@
 use super::{
-    command_for_binary, parse_tool_args_value, safe_prompt_arg, tool_call_message,
+    command_for_binary, images, parse_tool_args_value, safe_prompt_arg, tool_call_message,
     tool_result_patch, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
 use serde_json::Value;
@@ -11,6 +11,14 @@ pub(crate) fn agy_home() -> PathBuf {
 }
 
 pub struct AgyEngine;
+
+/// A resumed tab's path may itself come from an incorrect history index.
+/// Only a new, local conversation has an independent workspace choice.
+#[cfg(any(windows, test))]
+pub(super) fn creation_workspace(engine: &str, req: &SendRequest, remote: bool) -> Option<String> {
+    (engine == "agy" && !remote && req.session_id.is_none())
+        .then(|| req.workspace.to_string_lossy().into_owned())
+}
 
 /// 提取并规范化上下文窗口字段
 fn attach_context_window(mut usage: Value) -> Value {
@@ -44,7 +52,7 @@ impl Engine for AgyEngine {
     }
 
     fn supports_images(&self) -> bool {
-        false
+        true
     }
     fn supports_effort(&self) -> bool {
         true
@@ -110,6 +118,17 @@ impl Engine for AgyEngine {
             cmd.arg("--add-dir");
             cmd.arg(dir);
         }
+        for raw in &req.images {
+            if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {
+                if let Some(parent) = path.parent() {
+                    let parent_str = parent.to_string_lossy();
+                    if !parent_str.is_empty() && seen_dirs.insert(parent_str.to_string()) {
+                        cmd.arg("--add-dir");
+                        cmd.arg(parent.as_os_str());
+                    }
+                }
+            }
+        }
 
         if let Some(session_id) = req
             .session_id
@@ -121,10 +140,11 @@ impl Engine for AgyEngine {
             cmd.arg(session_id);
         }
 
+        let prompt_text = images::agy_prompt_with_images(&req.prompt, &req.images, &req.workspace);
         // `--print` is a string flag: the next token is the prompt. Keep it last
         // so a following option can never be swallowed as the prompt value.
         cmd.arg("--print");
-        cmd.arg(safe_prompt_arg(&req.prompt));
+        cmd.arg(safe_prompt_arg(&prompt_text));
 
         Ok(BuiltCommand {
             command: cmd,
@@ -171,7 +191,11 @@ fn effort_flag<'a>(requested: Option<&'a str>, model: &str) -> Option<&'a str> {
 
 fn model_encodes_effort(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    lower.ends_with("-high") || lower.ends_with("-medium") || lower.ends_with("-low")
+    lower.ends_with("-high")
+        || lower.ends_with("-xhigh")
+        || lower.ends_with("-max")
+        || lower.ends_with("-medium")
+        || lower.ends_with("-low")
 }
 
 fn event_name(value: &Value) -> &str {
@@ -285,6 +309,7 @@ mod tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         }
     }
 
@@ -302,6 +327,49 @@ mod tests {
         let mut out = Vec::new();
         AgyEngine.parse_line(line, &mut out);
         out
+    }
+
+    #[test]
+    fn declares_image_support() {
+        assert!(AgyEngine.supports_images());
+    }
+
+    #[test]
+    fn image_attachments_inject_into_prompt_and_add_dirs() {
+        let mut request = req(Some("auto"));
+        let external_image = std::env::temp_dir().join("pasted-sandbox").join("paste-1.png");
+        let external_dir = external_image.parent().unwrap().to_string_lossy().to_string();
+        request.images = vec![
+            external_image.to_string_lossy().to_string(),
+            "relative/nested/img.jpg".into(),
+        ];
+        let args = argv(&request);
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
+        assert!(args.windows(2).any(|w| w == ["--add-dir", &external_dir]));
+        // Build the expected relative path the same way the engine does.
+        // On Windows, PathBuf::from("/tmp/ws").join("relative").join("nested")
+        // is not the same string as workspace.join("relative/nested/img.jpg").parent()
+        // because push keeps slashes from the joined relative path and inserts `\`.
+        let rel_image = crate::engine::images::absolutize_image_path(
+            "relative/nested/img.jpg",
+            &request.workspace,
+        )
+        .expect("relative image path should resolve");
+        let rel_nested_dir = rel_image
+            .parent()
+            .expect("resolved relative image has a parent directory");
+        assert!(
+            args.windows(2).any(|w| w == ["--add-dir", &rel_nested_dir.to_string_lossy()]),
+            "expected --add-dir for relative image parent {rel_nested_dir:?}, args={args:?}"
+        );
+
+        let prompt = args.last().unwrap();
+        assert!(prompt.contains(crate::engine::images::AGY_IMAGE_MARKER.trim()));
+        assert!(prompt.contains(&format!("<image path=\"{}\"></image>", external_image.display())));
+        assert!(
+            prompt.contains(&format!("<image path=\"{}\"></image>", rel_image.display())),
+            "prompt should reference the resolved relative image path, prompt={prompt}"
+        );
     }
 
     #[test]
@@ -327,6 +395,19 @@ mod tests {
         let bypass = argv(&req(Some("bypass")));
         assert!(bypass.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!bypass.contains(&"--mode".to_string()));
+    }
+
+    #[test]
+    fn agy_only_binds_new_local_conversations() {
+        let mut request = req(None);
+        assert_eq!(
+            creation_workspace("agy", &request, false).as_deref(),
+            Some("/tmp/ws")
+        );
+        assert_eq!(creation_workspace("agy", &request, true), None);
+        assert_eq!(creation_workspace("claude", &request, false), None);
+        request.session_id = Some("existing".into());
+        assert_eq!(creation_workspace("agy", &request, false), None);
     }
 
     #[test]
@@ -356,6 +437,20 @@ mod tests {
         request.effort = Some("xhigh".into());
         let args = argv(&request);
         assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+    }
+
+    #[test]
+    fn effort_skipped_for_xhigh_and_max_slugs() {
+        for slug in ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-neon-max"] {
+            let mut request = req(Some("auto"));
+            request.model = Some(slug.into());
+            request.effort = Some("high".into());
+            let args = argv(&request);
+            assert!(
+                !args.contains(&"--effort".to_string()),
+                "expected no redundant --effort for {slug}, args={args:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,8 +6,7 @@ import { useChatStore } from "../store";
 import { useGitStore } from "@/features/git/store";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
-import { ipc } from "@/lib/ipc";
-import type { Message, TodosPayload } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE, ipc, type Message, type TodosPayload } from "@/lib/ipc";
 
 // Importing the real IPC module subscribes to settings and opens a WebSocket
 // in jsdom. Keep this UI/store suite offline; history is supplied per test.
@@ -143,6 +142,9 @@ describe("RunStatusStrip", () => {
         subagentHistory: [],
       }),
     );
+    // selectSession also reads plan reviews; unmocked it would dial the web
+    // bridge and hang whenever something else listens on the test origin.
+    vi.spyOn(ipc, "listPlanReviews").mockResolvedValue([]);
     const open = async (id: string) => {
       await act(async () => {
         await useChatStore.getState().selectSession("omp", id, WS);
@@ -203,6 +205,13 @@ describe("RunStatusStrip", () => {
         };
       });
     });
+    // The strip coalesces its session-wide folds; a structural row lands on
+    // the trailing edge, at most one refresh window later.
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 260);
+      await promise;
+    });
     expect(container.querySelector("[data-agent-step-key]")?.textContent).toContain("运行中");
     expect(pill("子代理").textContent).toContain("0/1");
   });
@@ -237,6 +246,20 @@ describe("RunStatusStrip", () => {
     expect(additions?.getAttribute("data-value")).toBe("10");
     expect(deletions?.getAttribute("aria-label")).toBe("−2");
     expect(deletions?.getAttribute("data-value")).toBe("2");
+  });
+
+  it("does not add Git's fallback to a settled diff on an alias of the same file", async () => {
+    seed([{
+      ...msg(1, "tool", "edit", "src/a.ts"),
+      result: { details: { perFileResults: [
+        { path: "src/a.ts" }, { path: "/ws/src/a.ts", diff: "+one" },
+      ] } },
+    }], false);
+    await renderStrip();
+    const edited = pill("已编辑");
+    expect(edited.querySelector("[data-testid='run-status-edit-additions']")?.getAttribute("data-value")).toBe("1");
+    await click(edited);
+    expect(container.querySelectorAll("[data-testid='run-status-files'] li")).toHaveLength(1);
   });
 
   it("opens panels single-open above the strip and closes on Esc", async () => {
@@ -296,6 +319,38 @@ describe("RunStatusStrip", () => {
     expect(container.querySelector("[data-testid='run-status-subagents']")?.textContent).not.toContain(
       "运行中",
     );
+  });
+
+  it("settles a running subagent pill from a hidden transcript status delivery", async () => {
+    const messages: Message[] = [
+      msg(1, "user", "run worker"),
+      {
+        ...msg(2, "tool", "task · Dispatching worker"),
+        args: { tasks: [{ name: "Worker", agent: "task", task: "Write tests" }] },
+      },
+    ];
+    const runningDelivery: Message = {
+      seq: 3,
+      role: AGENT_STATUS_ROLE,
+      text: "",
+      ts: null,
+      result: { details: { jobs: [{ jobId: "Worker", status: "running" }] } },
+    };
+    const completedDelivery: Message = {
+      ...runningDelivery,
+      seq: 4,
+      result: { details: { jobs: [{ jobId: "Worker", status: "completed" }] } },
+    };
+    seed([...messages, runningDelivery], true);
+    await renderStrip();
+    expect(pill("子代理").textContent).toContain("0/1");
+
+    await act(async () => seed([...messages, runningDelivery, completedDelivery], true));
+    expect(pill("子代理").textContent).toContain("1/1");
+    await click(pill("子代理"));
+    const panel = container.querySelector("[data-testid='run-status-subagents']")?.textContent;
+    expect(panel).toContain("已完成");
+    expect(panel).not.toContain("运行中");
   });
 
   it("renders nothing when the turn has no subagents or edits", async () => {
@@ -665,5 +720,88 @@ describe("RunStatusStrip", () => {
     expect(container.querySelector("[data-testid='todo-detail-overlay']")).toBeNull();
     expect(container.querySelectorAll("[data-todo-item-key]")).toHaveLength(1);
     expect(document.activeElement?.getAttribute("data-todo-item-key")).toBe("定位页面查询零条数原因");
+  });
+});
+
+describe("RunStatusStrip session switch", () => {
+  it("never shows the previous session's summary after a switch", async () => {
+    const edited = [msg(1, "user", "a"), msg(2, "tool", "edit_file", "/ws/src/a.ts")];
+    useChatStore.setState({
+      bySession: {
+        A: { messages: edited, streaming: true } as never,
+        B: { messages: [msg(1, "user", "b")], streaming: false } as never,
+      },
+    });
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="A" engine="pi" workspacePath={WS} />);
+    });
+    // A new tool row in A publishes on the leading edge and opens a window.
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        bySession: {
+          ...s.bySession,
+          A: {
+            messages: [...edited, msg(3, "tool", "edit_file", "/ws/src/b.ts")],
+            streaming: true,
+          } as never,
+        },
+      }));
+    });
+    expect(container.querySelector('[data-testid="run-status-strip"]')).not.toBeNull();
+
+    // Session B has nothing to summarize: the strip is gone in the same render.
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="B" engine="pi" workspacePath={WS} />);
+    });
+    expect(container.querySelector('[data-testid="run-status-strip"]')).toBeNull();
+  });
+
+  it("keeps git refresh on TTL across tab switches and force-refreshes only when a turn settles", async () => {
+    const refresh = vi.fn(async () => {});
+    useGitStore.setState({ refresh });
+    useChatStore.setState({
+      bySession: {
+        A: {
+          messages: [msg(1, "user", "a"), msg(2, "tool", "edit_file", "/ws/src/a.ts")],
+          streaming: false,
+        } as never,
+        B: {
+          messages: [
+            msg(1, "user", "b"),
+            msg(2, "tool", "edit_file", "/ws/src/a.ts"),
+            msg(3, "tool", "edit_file", "/ws/src/b.ts"),
+          ],
+          streaming: false,
+        } as never,
+      },
+    });
+
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="A" engine="pi" workspacePath={WS} />);
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, false);
+    refresh.mockClear();
+
+    // Switching to another settled session in the same workspace with a
+    // different edited file count must not bypass the 30s TTL.
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="B" engine="pi" workspacePath={WS} />);
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, false);
+    refresh.mockClear();
+
+    // A running turn in B settling (streaming: true -> false) force-refreshes.
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        bySession: { ...s.bySession, B: { ...s.bySession.B, streaming: true } },
+      }));
+    });
+    refresh.mockClear();
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        bySession: { ...s.bySession, B: { ...s.bySession.B, streaming: false } },
+      }));
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, true);
   });
 });

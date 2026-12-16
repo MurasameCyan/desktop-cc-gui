@@ -4,6 +4,7 @@ import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
+import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
@@ -24,6 +25,12 @@ import type { AiChatRepo, AiChatThread, ThreadAction } from "@/components/applic
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
+import {
+  engineDisplayName,
+  groupThreadsByEngine,
+  threadMatchesEngines,
+  useSessionEngineFilterView,
+} from "@/components/application/ai-chat/session-engine-filter";
 
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
@@ -78,6 +85,15 @@ function aggregateRunState(repo: AiChatRepo): { running: boolean; retrying: bool
   };
   visit(repo);
   return { running, retrying: running && allRetrying };
+}
+
+/** Any session of the workspace or its worktree descendants passes the
+ *  engine filter: a parent whose matches all live in worktrees stays lit. */
+function hasEngineMatch(repo: AiChatRepo, hidden: readonly string[]): boolean {
+  return (
+    repo.threads.some((thread) => threadMatchesEngines(thread, hidden)) ||
+    (repo.worktrees ?? []).some((child) => hasEngineMatch(child, hidden))
+  );
 }
 
 /** Row-hover actions (pin / rename / delete). Drafts only offer delete. */
@@ -152,11 +168,15 @@ function ThreadItem({
   retrying = false,
   unseen = false,
   isDraft = false,
+  filteredOut = false,
   tabIndex,
   onSelect,
   onAction,
   onContextMenu,
 }: AiChatThread & {
+  /** The open session sits outside the engine filter: kept (dimmed) so the
+   *  selection never vanishes; it hides once the user switches away. */
+  filteredOut?: boolean;
   tabIndex?: number;
   onSelect?: (id: string) => void;
   onAction?: (id: string, action: ThreadAction) => void;
@@ -165,6 +185,7 @@ function ThreadItem({
 }) {
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
+  const { t } = useTranslation();
   const startDrag = useDragSource(
     useCallback(() => {
       const session = sessionFromThreadId(id);
@@ -177,8 +198,8 @@ function ThreadItem({
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] pr-2 pl-9 transition-colors duration-150 ease",
-        isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
+        "group flex w-full items-center gap-2.5 pr-2 pl-9",
+        filteredOut && "opacity-50",
       )}
     >
       {/* The row body is the button; hover actions sit beside it so no
@@ -189,7 +210,10 @@ function ThreadItem({
         aria-current={isSelected ? "page" : undefined}
         onPointerDown={startDrag}
         onClick={() => id && onSelect?.(id)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+        className={cx(
+          "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] text-left transition-colors duration-150 ease",
+          isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
+        )}
       >
         {engine && (
           <EngineIcon
@@ -203,7 +227,7 @@ function ThreadItem({
             the row truncates it (same pattern as the repo row below). */}
         <span
           className="min-w-0 flex-1 truncate text-body-2-medium text-text-secondary"
-          title={label}
+          title={filteredOut ? `${label}\n${t("chat.engineFilterKeptActive")}` : label}
         >
           {pinned && (
             <Pin
@@ -301,6 +325,14 @@ function RepoHeaderRow({
   // 工作区行透传名下所有会话（含 worktree 子工作区）的运行状态：任意线程
   // 流式中即在前方显示同一个呼吸点；全部在退避重试时降为静态点。
   const { running, retrying } = aggregateRunState(repo);
+  // 引擎筛选生效时计数显示「匹配 / 总数」，没有匹配会话的工作区变暗但不隐藏
+  // （仍可右键、新建会话）。运行状态点仍按全部会话聚合，不漏掉被筛掉的运行会话。
+  const { hidden } = useSessionEngineFilterView();
+  const filtering = hidden.length > 0;
+  const matched = filtering
+    ? repo.threads.filter((thread) => threadMatchesEngines(thread, hidden)).length
+    : repo.threads.length;
+  const dimmed = filtering && !hasEngineMatch(repo, hidden);
   return (
     <div
       onContextMenu={onContextMenu}
@@ -339,6 +371,7 @@ function RepoHeaderRow({
         <span
           className={cx(
             "absolute inset-0 flex items-center justify-center transition-opacity duration-150",
+            dimmed && "opacity-50",
             dragHandleProps && "group-hover:opacity-0",
           )}
           aria-hidden
@@ -371,6 +404,7 @@ function RepoHeaderRow({
           className={cx(
             "truncate text-body-2-medium whitespace-nowrap text-text-secondary",
             running && "ml-1.5",
+            dimmed && "opacity-50",
           )}
         >
           {repo.label}
@@ -423,11 +457,12 @@ function RepoHeaderRow({
       )}
       <span
         className={cx(
-          "text-caption-2-medium text-text-tertiary",
+          "text-caption-2-medium text-text-tertiary tabular-nums",
           hasHoverActions ? "group-hover:hidden" : "ml-auto",
         )}
       >
-        {repo.threads.length}
+        {matched}
+        {filtering && <span className="opacity-60">/{repo.threads.length}</span>}
       </span>
     </div>
   );
@@ -462,6 +497,8 @@ function WorktreeChildRow({
   // 话行 / 页签同一套 `sidebar-thread-status` 视觉语言。更深的 worktree
   // 子级会话一并计入。
   const { running, retrying } = aggregateRunState(repo);
+  const { hidden } = useSessionEngineFilterView();
+  const dimmed = hidden.length > 0 && !hasEngineMatch(repo, hidden);
   return (
     <div
       onContextMenu={onContextMenu}
@@ -489,7 +526,12 @@ function WorktreeChildRow({
         {!expanded && running && (
           <ThreadStatusDot streaming retrying={retrying} unseen={false} />
         )}
-        <span className="min-w-0 flex-1 truncate text-body-2-medium text-text-secondary">
+        <span
+          className={cx(
+            "min-w-0 flex-1 truncate text-body-2-medium text-text-secondary",
+            dimmed && "opacity-50",
+          )}
+        >
           {repo.label}
         </span>
       </button>
@@ -725,7 +767,9 @@ export function SidebarDisclosure({
         expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
       )}
     >
-      <div className="min-h-0 overflow-hidden">{mounted ? children : null}</div>
+      {/* Keep the sticky arrow tied to the sidebar scroller. With overflow-clip,
+          the grid item also needs min-w-0 so long titles can't widen the group. */}
+      <div className="min-h-0 min-w-0 overflow-clip">{mounted ? children : null}</div>
     </div>
   );
 }
@@ -769,6 +813,80 @@ function RepoThreadList({
   );
 }
 
+/** One engine group of a workspace: `total` matching sessions, of which the
+ *  current page shows `visibleThreads`. */
+interface PagedEngineGroup {
+  engine: string;
+  total: number;
+  visibleThreads: AiChatThread[];
+  hiddenCount: number;
+}
+
+/** 「按引擎分组」显示：一个工作区的全部匹配会话先按引擎分成可折叠小组，再在
+ *  组内分页（每组各显示 threadLimit 条，「显示更多」同时放宽每组），较旧引擎
+ *  的组不会被较新引擎挤出第一页。组头沿用 worktree 子行的 chevron 样式，组内
+ *  会话带自己的树形连线。折叠状态只在内存里，工作区收起后重开即全部展开。 */
+function EngineThreadGroups({
+  groups,
+  renderThread,
+}: {
+  groups: PagedEngineGroup[];
+  renderThread: (thread: AiChatThread, inGroup: boolean) => ReactNode;
+}) {
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const toggle = (engine: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(engine)) next.delete(engine);
+      else next.add(engine);
+      return next;
+    });
+  return (
+    <>
+      {groups.map(({ engine, total, visibleThreads: items }) => {
+        const open = !collapsed.has(engine);
+        return (
+          <div key={engine} className="flex w-full flex-col">
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => toggle(engine)}
+              className="ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center gap-1.5 rounded-2lg py-[5px] pr-2 pl-2 text-left transition-colors duration-150 ease hover:bg-background-secondary-hover"
+            >
+              <ChevronRight
+                aria-hidden
+                className={cx(
+                  "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
+                  open && "rotate-90",
+                )}
+              />
+              {engine && (
+                <EngineIcon
+                  engine={engine}
+                  size={12}
+                  className="size-3 shrink-0 text-foreground-icon-secondary"
+                />
+              )}
+              <span className="min-w-0 flex-1 truncate text-caption-1-medium text-text-tertiary">
+                {engineDisplayName(engine)}
+              </span>
+              <span className="text-caption-2-medium text-text-tertiary">
+                {total}
+              </span>
+            </button>
+            <SidebarDisclosure expanded={open}>
+              <div className="relative ml-4 flex flex-col gap-0.5 pt-0.5">
+                <TreeConnector count={items.length} />
+                {items.map((thread) => renderThread(thread, true))}
+              </div>
+            </SidebarDisclosure>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 /** Paged thread rows with the tree connector and the show-more/fewer
  *  pagination buttons. The parent keeps this instance mounted throughout
  *  the close animation, then unmounts it; the next expand therefore starts
@@ -796,29 +914,108 @@ function PagedThreadList({
   // 挂载，重开后重新挂载即从 page 0 开始；动画期间快速重开时在 render 中直接
   // 调整（React 推荐的 adjust-state-during-render 模式，effect 会先闪一帧旧页）。
   const [page, setPage] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  const collapseLoaded = () => {
+    restoreFocus.current = true;
+    setPage(0);
+  };
+  useLayoutEffect(() => {
+    if (page !== 0 || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    // The rail disappears with the extra rows. Keep keyboard users on the
+    // same list and bring its compact version back into the scroll viewport.
+    moreRef.current?.focus({ preventScroll: true });
+    listRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }, [page]);
   const [prevExpanded, setPrevExpanded] = useState(expanded);
   if (prevExpanded !== expanded) {
     setPrevExpanded(expanded);
     if (expanded) setPage(0);
   }
-  const { visibleThreads, hiddenCount } = paginateThreads(threads, threadLimit, page);
+  const { hidden, grouped } = useSessionEngineFilterView();
+  const filtering = hidden.length > 0;
+  // 换筛选从第一页重新开始，免得「没有符合筛选的会话」旁边还挂着「收起」。
+  const [prevHidden, setPrevHidden] = useState(hidden);
+  if (prevHidden !== hidden) {
+    setPrevHidden(hidden);
+    setPage(0);
+  }
+  // 当前打开的会话即使不在筛选范围内也保留，避免选中项凭空消失。
+  const shownThreads = useMemo(
+    () =>
+      filtering
+        ? threads.filter(
+            (thread) =>
+              threadMatchesEngines(thread, hidden) ||
+              (thread.id !== undefined && thread.id === activeThreadId),
+          )
+        : threads,
+    [threads, hidden, filtering, activeThreadId],
+  );
+  const engineGroups = useMemo(
+    () => (grouped ? groupThreadsByEngine(shownThreads) : []),
+    [grouped, shownThreads],
+  );
+  const groups: PagedEngineGroup[] = engineGroups.map(({ engine, threads: items }) => ({
+    engine,
+    total: items.length,
+    ...paginateThreads(items, threadLimit, page),
+  }));
+  const { visibleThreads, hiddenCount } = grouped
+    ? {
+        visibleThreads: [],
+        hiddenCount: groups.reduce((sum, group) => sum + group.hiddenCount, 0),
+      }
+    : paginateThreads(shownThreads, threadLimit, page);
+  // The full-height collapse rail owns the left 28px. Pagination and engine
+  // headers start after it, so their padded edges remain independently clickable.
   const pageButtonClasses =
-    "flex w-full cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-4 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+    "ml-7 flex w-[calc(100%-1.75rem)] cursor-pointer items-center rounded-2lg py-[5px] pr-2 pl-2 text-caption-1-medium text-text-tertiary transition-colors duration-150 ease hover:bg-background-secondary-hover hover:text-text-secondary";
+  const renderThread = (thread: AiChatThread, inGroup = false) => (
+    <ThreadItem
+      key={thread.id ?? thread.label}
+      {...thread}
+      // 分组标题已带引擎图标，组内行不再重复。
+      engine={inGroup ? undefined : thread.engine}
+      filteredOut={filtering && !threadMatchesEngines(thread, hidden)}
+      isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
+      onSelect={onThreadSelect}
+      onAction={onThreadAction}
+      onContextMenu={onThreadContextMenu}
+    />
+  );
   return (
-    <div className="relative flex w-full flex-col gap-0.5 pt-0.5">
-      <TreeConnector count={visibleThreads.length} />
-      {visibleThreads.map((thread) => (
-        <ThreadItem
-          key={thread.id ?? thread.label}
-          {...thread}
-          isSelected={thread.id ? thread.id === activeThreadId : thread.isSelected}
-          onSelect={onThreadSelect}
-          onAction={onThreadAction}
-          onContextMenu={onThreadContextMenu}
-        />
-      ))}
+    <div ref={listRef} className="relative flex w-full flex-col gap-0.5 pt-0.5">
+      {page > 0 && (
+        <button
+          type="button"
+          aria-label={t("chat.collapseLoadedSessions")}
+          title={t("chat.collapseLoadedSessions")}
+          onClick={collapseLoaded}
+          className="absolute inset-y-0 left-0 z-10 flex w-7 cursor-pointer items-start rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+        >
+          <span className="sticky top-1 flex h-7 w-full items-center justify-center">
+            <ChevronUp className="size-3" aria-hidden />
+          </span>
+        </button>
+      )}
+      {filtering && shownThreads.length === 0 && threads.length > 0 ? (
+        <span className="py-[5px] pr-2 pl-9 text-caption-1-medium text-text-tertiary">
+          {t("chat.engineFilterNoMatch")}
+        </span>
+      ) : grouped ? (
+        <EngineThreadGroups groups={groups} renderThread={renderThread} />
+      ) : (
+        <>
+          <TreeConnector count={visibleThreads.length} />
+          {visibleThreads.map((thread) => renderThread(thread))}
+        </>
+      )}
       {hiddenCount > 0 ? (
         <button
+          ref={moreRef}
           type="button"
           onClick={() => setPage((value) => value + 1)}
           className={pageButtonClasses}
@@ -829,7 +1026,7 @@ function PagedThreadList({
       {page > 0 ? (
         <button
           type="button"
-          onClick={() => setPage(0)}
+          onClick={collapseLoaded}
           className={pageButtonClasses}
         >
           {t("chat.showFewerSessions")}

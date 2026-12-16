@@ -89,15 +89,23 @@ export interface TodosPayload {
 /** One AskUserQuestion question as the CLI emits it (control protocol). */
 export interface QuestionSpec {
   question: string;
+  /** Stable protocol field key; older cards use the displayed question. */
+  answerKey?: string;
+  /** Omitted on legacy cards, where every question requires an answer. */
+  required?: boolean;
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
   options: { label: string; description?: string; preview?: string }[];
 }
 
+export const AGENT_STATUS_ROLE = "__agent_status__";
+
 export interface Message {
   seq: number;
-  role: string; // "user" | "assistant" | "tool" | "thinking"
+  /** On a confirmed compaction summary, the command's seq in this transcript. */
+  compactCommandSeq?: number;
+  role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -105,10 +113,8 @@ export interface Message {
   args?: unknown;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
-  /** The engine's id for this tool call, when it reported one. Runtime-only:
-   *  a live result patch pairs to its call on this, so parallel calls of one
-   *  tool (four `TaskCreate` in a batch) each settle their own row. History
-   *  rows do not carry it — the backend pairs results by id while folding. */
+  /** Engine call id, shared by live events and transcript rows when available.
+   *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;
@@ -132,6 +138,11 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime-only grouping for output received without a local prompt.
+   *  Retained when history loading renumbers a live row. */
+  observedTurn?: number;
+  /** Stable callback identity if a live question or grant moved after history was loaded. */
+  actionSeq?: number;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
    * targeting `path`; pending until the user answers the card. `dir` is the
    * directory a grant would cover (grant_scope preview). `toolUseId` is the
@@ -152,6 +163,9 @@ export interface Message {
     runId: string;
     toolUseId?: string | null;
     questions: QuestionSpec[];
+    /** Approval choices presented through the regular question controls. */
+    kind?: "permission";
+    permission?: { toolName: string; input?: Record<string, unknown> };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
   };
@@ -164,6 +178,9 @@ export interface SessionPage {
   nextBefore: number | null;
   /** Delegation metadata before this page, restored from the session file. */
   subagentHistory: Message[];
+  /** Newest usage before this page, present only when no row on the page
+   *  carries one (the byte budget can cut a page to a single large row). */
+  latestUsage?: unknown;
 }
 
 /** Complete native source, or an editable native-record view for database CLIs. */
@@ -428,6 +445,56 @@ export interface EngineCatalog {
   remote?: boolean;
 }
 
+/** Retry cause as the host classified the CLI's own wording
+ *  (src-tauri/src/engine/activity.rs `classify_retry`). */
+export type RetryCategory =
+  | "network"
+  | "rate_limit"
+  | "overloaded"
+  | "server"
+  | "auth"
+  | "client"
+  | "unknown";
+
+export interface RunToolActivity {
+  id?: string;
+  name: string;
+  sinceMs: number;
+  detail?: string;
+}
+
+export interface RunRetryActivity {
+  atMs: number;
+  attempt: number;
+  max: number;
+  status?: number;
+  category: RetryCategory;
+  message: string;
+}
+
+export interface RunActivitySnapshot {
+  runId: string;
+  engine: string;
+  pid?: number;
+  startedAtMs: number;
+  lastOutputAtMs?: number;
+  lastEventAtMs?: number;
+  lastEvent?: string;
+  responseSinceMs?: number;
+  responseHasOutput: boolean;
+  block?: "thinking" | "text" | "tool_input" | "other";
+  blockSinceMs?: number;
+  tools: RunToolActivity[];
+  retries: RunRetryActivity[];
+  retrying: boolean;
+  compactingSinceMs?: number;
+  awaitingUser: boolean;
+  backgroundTasks: number;
+  lastWarn?: string;
+  lastWarnAtMs?: number;
+  nowMs: number;
+}
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;
@@ -516,6 +583,7 @@ export interface AppSettings {
   workspaceGroups: WorkspaceGroup[];
   /** Workspace id -> sidebar display alias; absent = show the folder name. */
   workspaceAliases: Record<string, string>;
+  workspaceDefaultEngines?: Record<string, string>;
   /** Ids of workspaces hidden into the sidebar's collapsible 已归档 section. */
   archivedWorkspaces: string[];
   language: string;
@@ -580,8 +648,12 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
+   *  (default), true = keep per-reply metadata visible under completed replies. */
+  alwaysShowReplyDetails?: boolean | null;
   /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
   notificationsEnabled?: boolean | null;
+  notificationSoundEnabled?: boolean | null;
   /** Notify when conversation turn completes: true/absent = enabled (default). */
   notifyOnCompletion?: boolean | null;
   /** Notify on interactive questions/permission/plan review: true/absent = enabled (default). */
@@ -660,6 +732,10 @@ export interface FileContent {
   text: string | null;
   dataUrl: string | null;
   truncated: boolean;
+  encoding?: "utf-8" | "gbk" | null;
+  bom?: boolean;
+  decodeError?: boolean;
+  lineEnding?: "lf" | "crlf" | "cr" | null;
   /** Served by a remote reader (e.g. WSL distro, features/files/remote-files):
    *  content is complete but writes are unsupported, so the editor stays
    *  read-only — distinct from `truncated`, which means partial content. */
@@ -736,8 +812,11 @@ export interface FileIndexEntry {
  *  distinct: the menu keys icons/badges/section grouping off this field,
  *  and per-kind merging lets a command and a skill share a name. "app" is
  *  frontend-only: injected by the picker for ccgui's own intercepted
- *  commands (/new, /compact), never emitted by the backend catalog. */
-export type SlashEntryKind = "command" | "skill" | "app";
+ *  commands (/new, /compact), never emitted by the backend catalog.
+ *  "cli" is a name the engine advertised in `system/init` but that has no
+ *  file under the scanned roots (built-in commands, plugin commands/skills,
+ *  MCP prompts); the payload carries the name only. */
+export type SlashEntryKind = "command" | "skill" | "app" | "cli";
 
 /** A `/` picker entry (`list_slash_commands`): workspace entries shadow
  *  global ones of the same name and kind. */
@@ -1049,6 +1128,13 @@ export interface GitStatus {
   untracked: GitFileEntry[];
 }
 
+/** Both sides of an image change as data URLs; a null side means the file
+ *  does not exist in that revision (added / deleted). */
+export interface GitImageDiff {
+  old: string | null;
+  new: string | null;
+}
+
 /** Compact status for a directory that is itself a Git worktree root. */
 export interface RepositorySummary {
   path: string;
@@ -1155,6 +1241,32 @@ export interface WebAccessInfo {
   token: string;
   lanIp: string;
   availableIps?: LanIpEntry[];
+}
+
+/** An app that connected to the MCP server (its MCP clientInfo). */
+export interface McpServerClient {
+  name: string;
+  version: string;
+  lastSeenAt: number;
+}
+
+/** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+/** A tool a plugin offers through the MCP server (`ctx.mcp.registerTool`). */
+export interface McpServerPluginTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerInfo {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  /** Empty until the server is first switched on. */
+  token: string;
+  clients: McpServerClient[];
+  /** Why the launch-time start failed, if it did. */
+  startError: string | null;
 }
 
 // ---- DeepSeek Harness local host ----
@@ -1488,6 +1600,11 @@ export const ipc = {
     settingsPromise = null;
     return fetchAppSettings();
   },
+  setWorkspaceDefaultEngine: async (workspaceId: string, engine: string) => {
+    const engines = await invoke<Record<string, string>>("set_workspace_default_engine", { workspaceId, engine });
+    settingsPromise = null;
+    return engines;
+  },
   updateAppSettings: async (settings: AppSettings) => {
     await invoke<void>("update_app_settings", { settings });
     // Drop the cache instead of caching `settings`: the backend adjusts what
@@ -1526,8 +1643,9 @@ export const ipc = {
     // setPetScale above); invalidate this window's shared read cache too.
     settingsPromise = null;
   },
-  setWindowTheme: (dark: boolean) =>
-    invoke<void>("set_window_theme", { dark }),
+  /** "system" clears the native override so the window follows the OS. */
+  setWindowTheme: (theme: "system" | "light" | "dark") =>
+    invoke<void>("set_window_theme", { theme }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine
@@ -1561,11 +1679,30 @@ export const ipc = {
      *  开启了记忆、引擎支持挂载时传）。 */
     memoryBot?: string | null;
   }) => invoke<SendResult>("send_message", args),
+  /** 预热常驻 OMP ACP 守护进程（若带 sessionId 则同步预加载会话，不产生用户回合）。 */
+  prewarmOmpSession: (args: {
+    workspacePath: string;
+    sessionId: string | null;
+    model: string | null;
+    effort: string | null;
+    permission: string | null;
+    providerId: string | null;
+    memoryBot: string | null;
+  }) => invoke<void>("prewarm_omp_session", args),
+  /** 关闭常驻 OMP ACP 守护进程中的空闲会话句柄（释放内存，不影响守护进程与其他会话）。 */
+  closeOmpSession: (sessionId: string) =>
+    invoke<void>("close_omp_session", { sessionId }),
+  closeIdleCodeBuddy: (sessionId: string) =>
+    invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),
+  /** Live activity facts for these runs (run-status panel; polled only while
+   *  the panel is open). Runs the host no longer tracks are absent. */
+  runActivity: (runIds: string[]) =>
+    invoke<RunActivitySnapshot[]>("run_activity", { runIds }),
   // 电脑操控 (computer use)
   /** macOS TCC probe. `osPermissionsRequired` is false on Windows/Linux,
    *  where the driver needs no OS grant. */
@@ -1593,6 +1730,19 @@ export const ipc = {
   }) => invoke<SendResult>("mission_agent_start", args),
   missionAgentInterrupt: (runId: string) =>
     invoke<boolean>("mission_agent_interrupt", { runId }),
+  /** 插件介绍翻译：零工具纯文本轮次，跑在应用目录下的空沙盒里（后端
+   *  translate.rs）。事件走 mission-agent://event，按 runId 路由。 */
+  translateTextStart: (args: {
+    /** 前端预生成的 runId（translate- 前缀）；先注册监听再 invoke。 */
+    runId: string;
+    engine: string;
+    prompt: string;
+    model: string | null;
+    effort: string | null;
+    providerId: string | null;
+  }) => invoke<SendResult>("translate_text_start", args),
+  translateTextInterrupt: (runId: string) =>
+    invoke<boolean>("translate_text_interrupt", { runId }),
   listEngines: () => invoke<EngineInfo[]>("list_engines"),
   /** Record a complete internal frame already accepted by its live capture
    * validator, so history reload can hide only that exact frame.
@@ -1608,6 +1758,18 @@ export const ipc = {
       engine,
       sessionId,
       frame,
+      workspacePath,
+    }),
+  recordAcceptedInternalFrames: (
+    engine: string,
+    sessionId: string,
+    frames: string[],
+    workspacePath: string,
+  ) =>
+    invoke<void>("record_accepted_internal_frames", {
+      engine,
+      sessionId,
+      frames,
       workspacePath,
     }),
   /** Persist a clipboard image to app home; returns its absolute path so it
@@ -1631,9 +1793,13 @@ export const ipc = {
    *  clipboard still carries the item (Linux has no native bridge). */
   setClipboardFilePaths: (paths: string[]) =>
     invoke<void>("clipboard_set_file_paths", { paths }),
-  listEngineModels: (engine: string, workspace?: string) =>
+  listEngineModels: (engine: string, workspace?: string, force?: boolean) =>
     withGrantRetry(() =>
-      invoke<EngineCatalog>("list_engine_models", { engine, workspace: workspace ?? null }),
+      invoke<EngineCatalog>("list_engine_models", {
+        engine,
+        workspace: workspace ?? null,
+        ...(force ? { force: true } : {}),
+      }),
     ),
   // history
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
@@ -1655,6 +1821,11 @@ export const ipc = {
     beforeSeq?: number | null,
     forceReload?: boolean,
   ) => invoke<SessionPage>("load_session_page", { engine, sessionId, limit, beforeSeq, forceReload }),
+  /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
+   *  base64. `full` returns the original for the lightbox; otherwise a
+   *  bounded thumbnail is generated once and cached by the backend. */
+  loadSessionImage: (reference: string, full?: boolean) =>
+    invoke<string>("load_session_image", { reference, full }),
   /** Full-text search over message bodies (⌘L palette). FTS5 trigram when
    *  every token is ≥3 chars, exact AND-substring LIKE otherwise. */
   searchMessages: (
@@ -1776,9 +1947,22 @@ export const ipc = {
     withGrantRetry(() =>
       invoke<DirEntry[]>("list_dir", { path, gitIgnoreRoot: opts?.gitIgnoreRoot }),
     ),
-  readFile: (path: string) => withGrantRetry(() => invoke<FileContent>("read_file", { path })),
-  writeFile: (path: string, content: string) =>
-    withGrantRetry(() => invoke<void>("write_file", { path, content })),
+  readFile: (path: string, encoding?: "utf-8" | "gbk") =>
+    withGrantRetry(() => invoke<FileContent>("read_file", { path, encoding: encoding ?? null })),
+  writeFile: (
+    path: string,
+    content: string,
+    encoding?: "utf-8" | "gbk",
+    bom?: boolean,
+    lineEnding?: "lf" | "crlf" | "cr",
+  ) =>
+    withGrantRetry(() => invoke<void>("write_file", {
+      path,
+      content,
+      encoding: encoding ?? null,
+      bom: bom ?? false,
+      lineEnding: lineEnding ?? null,
+    })),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),
@@ -1919,6 +2103,8 @@ export const ipc = {
       decision,
       feedback: feedback ?? null,
     }),
+  /** 启动时恢复仍在等待用户处理的计划。 */
+  listPendingPlanReviews: () => invoke<PlanReview[]>("list_pending_plan_reviews"),
   /** 会话的计划审批历史（重启后历史页加载；按 planId/revision 去重）。 */
   listPlanReviews: (engine: string, sessionId: string) =>
     invoke<PlanReview[]>("list_plan_reviews", { engine, sessionId }),
@@ -1936,6 +2122,9 @@ export const ipc = {
     invoke<GitTreeStatus>("git_tree_status", { levels }),
   gitDiff: (path: string, file: string, staged: boolean) =>
     invoke<string>("git_diff", { path, file, staged }),
+  /** Image files diff as bytes, not patch text. */
+  gitDiffImages: (path: string, file: string, staged: boolean) =>
+    invoke<GitImageDiff>("git_diff_images", { path, file, staged }),
   gitStage: (path: string, files: string[]) => invoke<void>("git_stage", { path, files }),
   gitUnstage: (path: string, files: string[]) =>
     invoke<void>("git_unstage", { path, files }),
@@ -2141,6 +2330,16 @@ export const ipc = {
   webAccessStatus: () => invoke<WebAccessInfo | null>("web_access_status"),
   webAccessAvailableIps: () => invoke<LanIpEntry[]>("web_access_available_ips"),
   webAccessRotateToken: () => invoke<string>("web_access_rotate_token"),
+  mcpServerStatus: () => invoke<McpServerInfo>("mcp_server_status"),
+  mcpServerSetEnabled: (enabled: boolean) =>
+    invoke<McpServerInfo>("mcp_server_set_enabled", { enabled }),
+  mcpServerRotateToken: () => invoke<McpServerInfo>("mcp_server_rotate_token"),
+  /** Answers an `mcp-server://request` the desktop window handled. */
+  mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
+    invoke<void>("mcp_server_reply", { requestId, result, error }),
+  /** The tools enabled plugins offer, so tools/list answers without the window. */
+  mcpServerSetPluginTools: (tools: McpServerPluginTool[]) =>
+    invoke<void>("mcp_server_set_plugin_tools", { tools }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),

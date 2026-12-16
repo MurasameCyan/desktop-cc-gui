@@ -18,6 +18,21 @@ fn base64_fits_limit(clean_len: usize) -> bool {
     clean_len <= MAX_PASTED_IMAGE_BYTES / 3 * 4 + 8
 }
 
+/// Data URLs from transcripts are not always emitted by the same encoder:
+/// browsers accept whitespace and omitted trailing padding, so accept both and
+/// hand downstream consumers a canonical padded payload.
+fn normalize_base64(payload: &str) -> Option<String> {
+    let mut clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let remainder = clean.len() % 4;
+    if remainder == 1 {
+        return None;
+    }
+    if remainder != 0 {
+        clean.extend(std::iter::repeat('=').take(4 - remainder));
+    }
+    Some(clean)
+}
+
 /// Persist validated image bytes under pasted-images with a UUID name.
 fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
     if bytes.is_empty() {
@@ -130,15 +145,95 @@ mod tests {
         assert!(save_pasted_image("!!!not-base64!!!".to_string(), "png".to_string()).is_err());
         assert!(save_pasted_image(String::new(), "png".to_string()).is_err());
     }
+
+    #[test]
+    fn history_image_reference_is_resolved_for_resend() {
+        let reference =
+            crate::history::images::externalize(&format!("data:image/png;base64,{PNG_B64}"))
+                .unwrap();
+        assert!(crate::history::images::is_ref(&reference));
+
+        let (mime, payload) = load_image(&reference, Path::new("/workspace")).unwrap();
+
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PNG_B64)
+                .unwrap()
+        );
+        let path = absolutize_image_path(&reference, Path::new("/workspace"))
+            .expect("path-based engines must receive the stored original");
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PNG_B64)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn unavailable_history_image_reports_a_clear_error() {
+        let error =
+            load_image(crate::history::images::UNAVAILABLE, Path::new("/workspace")).unwrap_err();
+        assert!(error.contains("unavailable"), "{error}");
+        assert!(absolutize_image_path(
+            crate::history::images::UNAVAILABLE,
+            Path::new("/workspace")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn data_url_accepts_wrapped_and_unpadded_base64() {
+        let unpadded = PNG_B64.trim_end_matches('=');
+        let wrapped = format!("{}\n  {}", &unpadded[..16], &unpadded[16..]);
+        let url = format!("data:image/png;base64,{wrapped}");
+
+        let (mime, payload) = load_image(&url, Path::new("/workspace")).unwrap();
+
+        assert_eq!(mime, "image/png");
+        assert_eq!(payload.len() % 4, 0);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PNG_B64)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn agy_prompt_with_images_injects_marker_and_paths() {
+        let empty = agy_prompt_with_images("plain prompt", &[], Path::new("/workspace"));
+        assert_eq!(empty, "plain prompt");
+
+        let prompt = agy_prompt_with_images(
+            "describe this",
+            &["/tmp/test.png".to_string(), "img.jpg".to_string()],
+            Path::new("/workspace"),
+        );
+        assert!(prompt.starts_with("describe this\n\n<!-- ccgui:agy-image-attachments -->\n"));
+        assert!(prompt.contains("<image path=\"/tmp/test.png\"></image>"));
+        let joined = Path::new("/workspace").join("img.jpg");
+        assert!(prompt.contains(&format!("<image path=\"{}\"></image>", joined.display())));
+    }
 }
 
 /// Normalize an image reference to an absolute local path: trims, skips
-/// `data:` URLs and empty refs (no file to reference), strips a `file://`
-/// prefix, and joins relative paths onto the workspace.
+/// `data:` URLs and empty refs (no file to reference), resolves externalized
+/// history images to their stored original, strips a `file://` prefix, and
+/// joins relative paths onto the workspace.
 pub(crate) fn absolutize_image_path(raw: &str, workspace: &Path) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("data:") {
         return None;
+    }
+    if crate::history::images::is_ref(trimmed) {
+        return crate::history::images::original_path(trimmed).ok();
     }
     let path = PathBuf::from(trimmed.trim_start_matches("file://"));
     Some(if path.is_absolute() {
@@ -158,12 +253,16 @@ pub fn load_image(
     if trimmed.is_empty() {
         return Err("empty image reference".to_string());
     }
+    if crate::history::images::is_ref(trimmed) {
+        return crate::history::images::load_original(trimmed);
+    }
     if let Some(rest) = trimmed.strip_prefix("data:") {
         let (meta, payload) = rest
             .split_once(',')
             .ok_or_else(|| "malformed data url".to_string())?;
         let mime = meta.strip_suffix(";base64").unwrap_or("image/png");
-        let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        let clean =
+            normalize_base64(payload).ok_or_else(|| "invalid base64 payload".to_string())?;
         if clean.is_empty() {
             return Err("empty data url payload".to_string());
         }
@@ -286,6 +385,29 @@ pub fn minimax_prompt_with_images(prompt: &str, images: &[String], workspace: &P
     out.push_str(MINIMAX_IMAGE_MARKER);
     out.push_str("The user attached the following image file(s). ");
     out.push_str("Read each path below with your file tools before answering any question about visual content.\n");
+    for (index, path) in paths.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", index + 1, path.display()));
+        out.push_str(&format!("<image path=\"{}\"></image>\n", path.display()));
+    }
+    out
+}
+
+/// Antigravity image injection: absolute path tags the agent reads with its file tools.
+/// Marker lets history parsing strip the instruction block.
+pub const AGY_IMAGE_MARKER: &str = "\n\n<!-- ccgui:agy-image-attachments -->\n";
+
+pub fn agy_prompt_with_images(prompt: &str, images: &[String], workspace: &Path) -> String {
+    let paths: Vec<PathBuf> = images
+        .iter()
+        .filter_map(|raw| absolutize_image_path(raw, workspace))
+        .collect();
+    if paths.is_empty() {
+        return prompt.to_string();
+    }
+    let mut out = prompt.trim_end().to_string();
+    out.push_str(AGY_IMAGE_MARKER);
+    out.push_str("The user attached the following image file(s). ");
+    out.push_str("Read each path below with your read_file tool before answering any question about visual content.\n");
     for (index, path) in paths.iter().enumerate() {
         out.push_str(&format!("{}. {}\n", index + 1, path.display()));
         out.push_str(&format!("<image path=\"{}\"></image>\n", path.display()));

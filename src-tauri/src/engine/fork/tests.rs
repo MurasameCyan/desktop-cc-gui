@@ -438,6 +438,8 @@ fn codex_cut_lands_between_complete_turns() {
             text: "第一轮提问".into(),
             ts: None,
             path: None,
+            compact_command_seq: None,
+            tool_call_id: None,
             args: None,
             result: None,
             todos: None,
@@ -453,6 +455,8 @@ fn codex_cut_lands_between_complete_turns() {
             text: "第二轮提问".into(),
             ts: None,
             path: None,
+            compact_command_seq: None,
+            tool_call_id: None,
             args: None,
             result: None,
             todos: None,
@@ -1124,6 +1128,7 @@ fn registration_writes_the_numbered_branch_title() {
     ]
     .join("\n");
     std::fs::write(&src_path, body + "\n").unwrap();
+    crate::history::claude_sessions::append_title(&src_path, "源会话旧标题").unwrap();
 
     // 源会话行（扫描器或更早的登记留下的）
     {
@@ -1145,6 +1150,19 @@ fn registration_writes_the_numbered_branch_title() {
         register_fork_landing_with_path(&db, "claude", src_id, target, None, Some(&title), &mut Vec::new())
             .unwrap(),
         "登记必须成功（文件已由 materialize 写好）"
+    );
+
+    let summary = crate::history::scan_summary_file(
+        "claude", &dir.join(format!("{target}.jsonl")), &Default::default(),
+    ).unwrap();
+    assert_eq!(summary.native_title.as_deref(), Some(title.as_str()), "重扫不得用复制来的源标题覆盖分支名");
+
+    let transcript = std::fs::read_to_string(dir.join(format!("{target}.jsonl"))).unwrap();
+    let last_record: serde_json::Value =
+        serde_json::from_str(transcript.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last_record,
+        serde_json::json!({"type":"agent-name", "agentName":title, "sessionId":target})
     );
 
     let stored: Option<String> = {
@@ -1228,6 +1246,8 @@ fn codex_cut_never_lands_inside_a_turn() {
         text: "唯一一轮".into(),
         ts: None,
         path: None,
+        compact_command_seq: None,
+        tool_call_id: None,
         args: None,
         result: None,
         todos: None,
@@ -1254,6 +1274,8 @@ fn user_message(seq: i64, text: &str) -> crate::history::Message {
         text: text.into(),
         ts: None,
         path: None,
+        compact_command_seq: None,
+        tool_call_id: None,
         args: None,
         result: None,
         todos: None,

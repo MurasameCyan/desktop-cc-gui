@@ -84,10 +84,16 @@ export interface ChatStore {
    *  (default), false = stay expanded until the user folds it. Persisted in
    *  app settings. */
   thinkingAutoCollapse: boolean;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
+   *  (default), true = keep completed replies' metadata visible. Persisted in
+   *  app settings. */
+  alwaysShowReplyDetails: boolean;
   /** 宽幕布: true = the chat content column fills its pane instead of the
    *  centered track (750px / 48rem by default). Persisted in app settings. */
   wideLayout: boolean;
   bySession: Record<string, SessionState>;
+  /** Open plan approvals survive eviction from the closed-tab history cache. */
+  pendingPlanReviewsByKey: Record<string, readonly PlanReview[]>;
   /** Flat sessionKey -> streaming map, written only when a flag flips. The
    * tab strip and sidebar select this instead of scanning bySession on every
    * store write (streaming deltas would otherwise re-render them per frame). */
@@ -186,7 +192,11 @@ export interface ChatStore {
     workspacePath: string,
     toIndex: number,
   ) => void;
-  startNewChat: (workspacePath: string) => void;
+  workspaceDefaultEngines: Record<string, string>;
+  unavailableNewChat: { workspacePath: string; engine: string; onOpened?: () => void } | null;
+  dismissUnavailableNewChat: () => void;
+  setWorkspaceDefaultEngine: (workspaceId: string, engine: string) => Promise<void>;
+  startNewChat: (workspacePath: string, engineOverride?: string, onOpened?: () => void) => void;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
@@ -227,6 +237,8 @@ export interface ChatStore {
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
+  /** 始终显示回复明细 (设置 → 通用 → 行为), persisted in app settings. */
+  setAlwaysShowReplyDetails: (alwaysShow: boolean) => void;
   /** 宽幕布 (设置 → 通用 → 外观), persisted in app settings. */
   setWideLayout: (wide: boolean) => void;
   setDraft: (key: string, text: string) => void;
@@ -245,6 +257,10 @@ export interface ChatStore {
    *  computer-use command); the composer keeps the user's draft. */
   setSessionError: (key: string, message: string) => void;
   loadEarlier: (key?: string) => Promise<void>;
+  /** Refresh hidden delegation status deliveries from the latest history page. */
+  refreshSubagentStatus: (key: string) => Promise<void>;
+  /** Cancel retries and discard an in-flight subagent-status result. */
+  cancelSubagentStatusRefresh: (key: string) => void;
   /** 发送。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
   send: (
     prompt: string,
@@ -296,7 +312,7 @@ export interface ChatStore {
   /** Drop every queued message from a session (default: the active one). */
   clearQueue: (key?: string) => void;
   /** Stop the running turn (default: the active session). */
-  interrupt: (target?: ActiveSession | null) => Promise<void>;
+  interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
   deleteSession: (engine: string, sessionId: string) => Promise<void>;
   pinSession: (

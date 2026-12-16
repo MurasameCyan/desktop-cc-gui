@@ -1,8 +1,10 @@
 mod agy;
 mod codex_titles;
+pub(crate) mod claude_sessions;
 pub(crate) mod discovery;
 pub(crate) mod edit;
 mod extract;
+pub(crate) mod images;
 pub mod reader;
 pub mod scanner;
 pub mod search;
@@ -14,7 +16,7 @@ pub use extract::{
 
 // `user_row_lines` 只服务于分叉切点（`engine::fork`），不该出现在对外面上，
 // 所以按 crate 可见性单独再导出，而不是并进上面的 `pub use`。
-pub(crate) use extract::user_row_lines;
+pub(crate) use extract::{codex_fork_lines, user_row_lines};
 
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。
@@ -29,6 +31,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,
+    /// Only present on a summary paired with a command in the same native turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_command_seq: Option<i64>,
     pub role: String,
     pub text: String,
     pub ts: Option<String>,
@@ -36,6 +41,9 @@ pub struct Message {
     /// chip in the timeline. None for non-tool rows and path-less tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A client joining mid-call must be able to pair the live receipt with this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Full tool-call arguments (object / array / string). Rendered in the
     /// expandable tool-call panel. None when the engine only recorded a name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,8 +63,11 @@ pub struct Message {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    /// Image attachments on user messages: data URLs (claude/pi/omp) or
-    /// absolute paths (kimi/codex). Empty for every other row.
+    /// Image attachments on user messages: data URLs (claude/pi/omp/opencode)
+    /// or absolute paths (kimi/agy) as parsed. Pages swap data URLs for a
+    /// `ccgui-image:<sha>.<ext>` store reference or `ccgui-image:unavailable`
+    /// (`history::reader`), resolved by `load_session_image`, so a page never
+    /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }

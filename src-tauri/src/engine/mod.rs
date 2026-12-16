@@ -1,3 +1,4 @@
+mod activity;
 pub mod agy;
 pub mod claude;
 mod claude_channel;
@@ -34,6 +35,7 @@ mod kimi_acp;
 pub mod minimax;
 mod minimax_acp;
 pub mod models;
+pub mod omp_daemon;
 pub mod opencode;
 pub mod opencode_server;
 mod opencode_session;
@@ -54,8 +56,8 @@ pub(crate) use resolve::command_for_binary;
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
     assistant_message, parse_todo_args, parse_todo_result, parse_tool_args_value, push_session_id, safe_prompt_arg,
-    tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
-    tool_path_arg, tool_result_patch, tool_result_patch_with_id,
+    tool_call_identity, tool_call_message, tool_call_message_with_id, tool_call_patch_with_id,
+    tool_path_arg, tool_result_patch, tool_result_patch_with_id, tool_settled,
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
 pub use plan_review::{PlanApproval, PlanReview, PlanReviewKind};
@@ -65,7 +67,8 @@ pub use registry::{ChildEntry, ProcessRegistry};
 // Stdout reader / per-turn streaming plumbing (reader.rs).
 pub use reader::sweep_staging_dirs;
 pub(crate) use reader::{
-    cleanup_staged_files, read_line_capped, run_reader, spawn_stderr_capture, spawn_stdin_writer,
+    cleanup_staged_files, read_line_capped, run_process_reader,
+    spawn_stderr_capture, spawn_stdin_writer,
     LineRead, RunContext, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
 
@@ -171,6 +174,10 @@ pub struct SendRequest {
     /// 逐次调用的工具白名单（任务工作台只读节点）：引擎必须真正把它兑现
     /// 为运行时约束，否则 prepare_launch 直接拒绝——不允许用节点名假装。
     pub allowed_tools: Option<Vec<String>>,
+    /// 纯文本轮次（插件介绍翻译，translate.rs）：不给模型任何工具、不挂
+    /// MCP、不加载扩展。输入是不可信的第三方文本，必须真正零工具；引擎
+    /// 不能兑现（`Engine::supports_no_tools`）时 prepare_launch 直接拒绝。
+    pub no_tools: bool,
 }
 pub struct BuiltCommand {
     pub command: Command,
@@ -284,6 +291,13 @@ pub trait Engine: Send + Sync {
     /// read-only nodes). Engines that return false are rejected before
     /// spawn rather than silently running without the constraint.
     fn supports_tool_constraints(&self) -> bool {
+        false
+    }
+    /// Whether this engine can run a turn with zero tools and zero MCP
+    /// servers (`SendRequest::no_tools`). Engines that return false are
+    /// rejected before spawn: a text-only turn fed untrusted input must not
+    /// silently fall back to the default tool set.
+    fn supports_no_tools(&self) -> bool {
         false
     }
     /// Permission modes this engine can honor at spawn ("auto" | "manual" |
@@ -533,6 +547,14 @@ fn ensure_plan_approval(
     Ok(())
 }
 
+/// Engines that run the host's compact entry as a driver-level command instead
+/// of a chat message: omp has a native `compact` rpc, and the codex app-server
+/// has `thread/compact/start`. Every other engine still receives `/compact` as
+/// a prompt and decides for itself what that means.
+fn honors_native_compact(engine: &str) -> bool {
+    matches!(engine, "omp" | "codex")
+}
+
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
     comparison_model: Option<Option<String>>,
@@ -557,6 +579,7 @@ fn prepare_launch(
     computer_use: Option<bool>,
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
+    no_tools: bool,
     wsl: bool,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
@@ -590,6 +613,18 @@ fn prepare_launch(
         Some(_) => return Err("tool constraints must not be empty".into()),
         None => None,
     };
+    // 零工具轮次与白名单/电脑操控/记忆互斥：它们都会往进程里挂工具。
+    if no_tools {
+        if !engine_impl.supports_no_tools() {
+            return Err(format!("engine {engine} does not support tool-less runs"));
+        }
+        if allowed_tools.is_some()
+            || computer_use == Some(true)
+            || memory_bot.as_deref().is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err("tool-less runs cannot carry tools, computer use or memory".into());
+        }
+    }
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
     let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
     let channel_env = provider
@@ -616,7 +651,7 @@ fn prepare_launch(
         workspace: PathBuf::from(workspace_path),
         prompt: effective_prompt(&prompt, prompt_contributions),
         prompt_contributions: Vec::new(),
-        native_compact: native_compact.unwrap_or(false) && engine == "omp",
+        native_compact: native_compact.unwrap_or(false) && honors_native_compact(engine),
         images: image_paths.unwrap_or_default(),
         model,
         effort,
@@ -651,6 +686,7 @@ fn prepare_launch(
             })
             .filter(|_| engine_impl.supports_memory()),
         allowed_tools,
+        no_tools,
     };
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
@@ -668,9 +704,15 @@ fn prepare_launch(
         engine_impl.build_command(&req, &bin)?
     };
     // 按需启动的 MCP 条目：只对本机工作区、无工具白名单的普通发送生效
-    // （远端 CLI 读不到本机 exe；只读/计划隔离要求零 MCP）。失败就保持
-    // 随会话启动，不拦发送。
-    if !wsl && req.allowed_tools.is_none() && !codex_read_only::requested(&req) {
+    // （远端 CLI 读不到本机 exe；只读/计划隔离要求零 MCP）。
+    // 走常驻 OMP ACP 守护进程时，按需 MCP 直接在 ACP `mcpServers` 里包
+    // `--mcp-lazy --`，不再写工作区 `.omp/mcp.json`。失败就保持随会话启动。
+    if !wsl
+        && req.allowed_tools.is_none()
+        && !req.no_tools
+        && !codex_read_only::requested(&req)
+        && !omp_daemon::should_use_daemon(engine, &req, wsl)
+    {
         let servers = crate::mcp::launch::on_demand_servers(engine, &req.workspace);
         if !servers.is_empty() {
             if let Err(error) = engine_impl.mount_on_demand(&mut built, &servers, &req.workspace) {
@@ -811,6 +853,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         None,
         allowed_tools,
+        false,
     )
     .await
 }
@@ -873,6 +916,45 @@ pub(crate) async fn mission_agent_send(
         None,
         None,
         allowed_tools,
+        false,
+    )
+    .await
+}
+
+/// 纯文本翻译轮次入口（translate::translate_text_start 调用）：同一条
+/// spawn/reader/registry 管线，事件借用任务工作台的 `mission-agent://event`
+/// 流（前端按 run id 路由，未登记的 run 被忽略）。`no_tools` 恒为真：
+/// 输入是不可信的第三方文本，引擎不能兑现零工具时 prepare_launch 拒绝。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn translate_text_send(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+    provider_id: Option<String>,
+    run_id: String,
+) -> Result<SendResult, String> {
+    send_message_inner_with_sink(
+        state,
+        Arc::clone(&state.mission_sink),
+        engine,
+        workspace_path,
+        None,
+        prompt,
+        Vec::new(),
+        None,
+        None,
+        model,
+        effort,
+        None,
+        provider_id,
+        Some(run_id),
+        None,
+        None,
+        None,
+        true,
     )
     .await
 }
@@ -913,6 +995,7 @@ pub async fn send_message_inner(
         computer_use,
         memory_bot,
         None,
+        false,
     )
     .await
 }
@@ -936,6 +1019,7 @@ async fn send_message_inner_with_sink(
     computer_use: Option<bool>,
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
+    no_tools: bool,
 ) -> Result<SendResult, String> {
     // A claude process may still be alive for a background task's follow-up
     // turn on this very session. A new process would stop that task, so the
@@ -980,42 +1064,7 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
-    // Reserve the run id atomically, before the first await: a contains_key
-    // check here with the registry insert after spawn would let two
-    // concurrent sends carrying the same client id both pass, and the second
-    // insert would overwrite the first entry — orphaning its child (no key
-    // routes an interrupt to it) and streaming two runs under one runId.
-    // The placeholder owns the run's killed/reader_abort handles, so a Stop
-    // landing inside the launch window still settles the turn; every error
-    // path before the real registration drops the reservation.
-    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader_abort = Arc::new(std::sync::OnceLock::new());
-    {
-        let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
-        state.processes.ensure_session_not_editing(session_id.as_deref())?;
-        if map.contains_key(&run_id) {
-            return Err("run id already active".into());
-        }
-        if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
-            return Err(format!(
-                "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
-            ));
-        }
-        let entry = ChildEntry {
-            child: None,
-            pid: 0,
-            run_id: run_id.clone(),
-            killed: Arc::clone(&killed),
-            reader_abort: Arc::clone(&reader_abort),
-            stdin: None,
-            questions: Arc::new(Mutex::new(HashMap::new())),
-            plans: Arc::new(Mutex::new(HashMap::new())),
-        };
-        if let Some(session_id) = session_id.as_ref() {
-            map.entry(session_id.clone()).or_insert_with(|| entry.clone());
-        }
-        map.insert(run_id.clone(), entry);
-    }
+    let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
     let reserved = run_id.clone();
     let result = send_reserved(
         state,
@@ -1037,6 +1086,7 @@ async fn send_message_inner_with_sink(
         computer_use,
         memory_bot,
         allowed_tools,
+        no_tools,
     )
     .await;
     if result.is_err() {
@@ -1044,6 +1094,144 @@ async fn send_message_inner_with_sink(
     }
     result
 }
+/// Reserve a chat run id atomically before the first await: the placeholder
+/// owns the run's killed/reader_abort handles so Stop landing during launch
+/// still settles the turn; every error path drops the reservation.
+fn reserve_chat_run(
+    state: &crate::AppState,
+    session_id: Option<&str>,
+    run_id: &str,
+) -> Result<
+    (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    ),
+    String,
+> {
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_abort = Arc::new(std::sync::OnceLock::new());
+    let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
+    state.processes.ensure_session_not_editing(session_id)?;
+    if map.contains_key(run_id) {
+        return Err("run id already active".into());
+    }
+    if registry::active_run_count(&map) >= MAX_CONCURRENT_RUNS {
+        return Err(format!(
+            "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
+        ));
+    }
+    let entry = ChildEntry {
+        child: None,
+        pid: 0,
+        run_id: run_id.to_string(),
+        killed: Arc::clone(&killed),
+        reader_abort: Arc::clone(&reader_abort),
+        stdin: None,
+        questions: Arc::new(Mutex::new(HashMap::new())),
+        plans: Arc::new(Mutex::new(HashMap::new())),
+    };
+    if let Some(session_id) = session_id {
+        map.entry(session_id.to_string()).or_insert_with(|| entry.clone());
+    }
+    map.insert(run_id.to_string(), entry);
+    Ok((killed, reader_abort))
+}
+
+/// Pre-warm the single-instance `omp --mode acp` daemon (and optionally load
+/// an existing session via `session/resume`) while the user reads or composes.
+/// Never creates a user turn; safe to call on pending tabs, existing tabs, or
+/// workspace switch.
+#[tauri::command]
+pub async fn prewarm_omp_session(
+    state: tauri::State<'_, crate::AppState>,
+    workspace_path: String,
+    session_id: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    memory_bot: Option<String>,
+) -> Result<(), String> {
+    if permission.as_deref() == Some("plan")
+        || memory_bot.as_deref().is_some_and(|id| !id.trim().is_empty())
+    {
+        return Ok(());
+    }
+    let db = Arc::clone(&state.db);
+    let ws = workspace_path.clone();
+    let session_for_launch = session_id.clone();
+    let model_for_launch = model.clone();
+    let effort_for_launch = effort.clone();
+    let permission_for_launch = permission.clone();
+    let provider_for_launch = provider_id.clone();
+    let (wsl_tp, mut launch, child_search_path) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let wsl_tp = wsl_transport::transport_for_workspace(&db, &ws);
+            if wsl_tp.is_some() {
+                return Ok((wsl_tp, None, None));
+            }
+            let launch = prepare_launch(
+                "omp",
+                &ws,
+                session_for_launch,
+                String::new(),
+                Vec::new(),
+                None,
+                None,
+                model_for_launch,
+                effort_for_launch,
+                permission_for_launch,
+                Vec::new(),
+                provider_for_launch,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )?;
+            let child_search_path = resolve::cli_search_path();
+            Ok((None, Some(launch), Some(child_search_path)))
+        })
+        .await
+        .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
+    if wsl_tp.is_some() {
+        return Ok(());
+    }
+    let Some(mut launch) = launch.take() else {
+        return Ok(());
+    };
+    let use_daemon = omp_daemon::should_use_daemon("omp", &launch.req, false);
+    if let Some(restore) = &launch.built.mcp_restore {
+        restore.restore();
+    }
+    cleanup_staged_files(&launch.built.cleanup_files);
+    if !use_daemon {
+        return Ok(());
+    }
+    pi_family_env::apply(&mut launch.built.command, "omp").await;
+    let spec = omp_daemon::OmpDaemonSpec::from_launch(
+        launch.bin,
+        &launch.req,
+        &launch.built.command,
+        child_search_path,
+    )?;
+    state
+        .omp_daemon
+        .prewarm(&spec, &launch.req.workspace, launch.req.session_id.as_deref())
+        .await
+}
+
+/// Close an idle OMP session inside the shared ACP daemon (e.g. tab closed)
+/// to free its memory without touching the daemon or any active sibling turns.
+#[tauri::command]
+pub async fn close_omp_session(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.omp_daemon.close_session(&session_id).await;
+    Ok(())
+}
+
 /// Write a new prompt into the process that settled its turn but stays alive
 /// for a background task's follow-up turn on `session_id`. Returns that run's
 /// id, or None when no such process exists, its launch settings no longer
@@ -1103,34 +1291,89 @@ async fn send_reserved(
     computer_use: Option<bool>,
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
+    no_tools: bool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
-    let wsl_tp = wsl_transport::transport_for_workspace(&state.db, &workspace_path);
-    let mut launch = prepare_launch(
-        &engine,
-        &workspace_path,
-        session_id,
-        prompt,
-        prompt_contributions,
-        native_compact,
-        image_paths,
-        model,
-        effort,
-        permission,
-        // Every user-granted directory rides along as a launch argument, so
-        // a grant approved mid-conversation takes effect on the next send
-        // (each send is a fresh process).
-        state.db.granted_roots().unwrap_or_default(),
-        provider_id,
-        computer_use,
-        memory_bot,
-        allowed_tools,
-        wsl_tp.is_some(),
-    )?;
+    // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
+    // 还有 npm prefix 探测与二进制元数据读取)，放进 blocking 池，避免卡住
+    // Tokio 异步 worker 拖慢其他会话的发送与事件。
+    let db = Arc::clone(&state.db);
+    let engine_for_launch = engine.clone();
+    let workspace_for_launch = workspace_path.clone();
+    let (wsl_tp, mut launch, child_search_path) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
+            // Every user-granted directory rides along as a launch argument, so
+            // a grant approved mid-conversation takes effect on the next send
+            // (each send is a fresh process). Tool-less runs have no file tool
+            // to hand them to.
+            let additional_dirs = if no_tools {
+                Vec::new()
+            } else {
+                db.granted_roots().unwrap_or_default()
+            };
+            let launch = prepare_launch(
+                &engine_for_launch,
+                &workspace_for_launch,
+                session_id,
+                prompt,
+                prompt_contributions,
+                native_compact,
+                image_paths,
+                model,
+                effort,
+                permission,
+                additional_dirs,
+                provider_id,
+                computer_use,
+                memory_bot,
+                allowed_tools,
+                no_tools,
+                wsl_tp.is_some(),
+            )?;
+            Ok((wsl_tp, launch, resolve::cli_search_path()))
+        })
+        .await
+        .map_err(|e| format!("prepare launch task failed: {e}"))??;
     if wsl_tp.is_none() && matches!(engine.as_str(), "pi" | "omp") {
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
         pi_family_env::apply(&mut launch.built.command, &engine).await;
+    }
+    // Eligible local OMP turns run on the shared long-lived `omp --mode acp`
+    // daemon: single process across sessions & workspaces, zero cold start on
+    // new chat / session switch / model switch, concurrent sessions supported.
+    if omp_daemon::should_use_daemon(&engine, &launch.req, wsl_tp.is_some()) {
+        if let Some(restore) = &launch.built.mcp_restore {
+            restore.restore();
+        }
+        cleanup_staged_files(&launch.built.cleanup_files);
+        let spec = omp_daemon::OmpDaemonSpec::from_launch(
+            launch.bin.clone(),
+            &launch.req,
+            &launch.built.command,
+            Some(child_search_path),
+        )?;
+        return send_host_stream(
+            state,
+            sink,
+            launch,
+            engine,
+            run_id,
+            killed,
+            reader_abort,
+            Some(spec),
+        )
+        .await;
+    }
+    // Non-daemon OMP send (plan / computer-use / memory-bot / tool-constrained
+    // / WSL): close any idle handle the resident ACP daemon holds on this
+    // session so `--resume` on the isolated process never collides with the
+    // daemon's session lock file or cached state.
+    if engine == "omp" {
+        if let Some(sid) = launch.req.session_id.as_deref() {
+            state.omp_daemon.close_session(sid).await;
+        }
     }
     // pi/omp: the injected extension observes the provider response's own
     // `model` field and appends it to a per-run sidecar. The reader consults
@@ -1165,7 +1408,17 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
-        return send_host_stream(state, launch, engine, run_id, killed, reader_abort).await;
+        return send_host_stream(
+            state,
+            sink,
+            launch,
+            engine,
+            run_id,
+            killed,
+            reader_abort,
+            None,
+        )
+        .await;
     }
     let (mut command, extra_cleanup, skip_local_cwd) = match &wsl_tp {
         Some(tp) => {
@@ -1242,7 +1495,51 @@ async fn send_reserved(
     // find the interpreter. Same dirs find_cli_binary searched; appended
     // after the process PATH, so normal resolution order is unchanged.
     // Harmless for the WSL/ssh-wrapped command (local env doesn't cross).
-    command.env("PATH", resolve::cli_search_path());
+    command.env("PATH", child_search_path);
+
+    let signature = (engine == "codebuddy"
+        && wsl_tp.is_none()
+        && Arc::ptr_eq(&sink, &state.sink)
+        && computer_use != Some(true)
+        && launch.req.memory_bot.is_none())
+        .then(|| codebuddy::launch_signature(&command, &cleanup_files))
+        .flatten();
+    if engine == "codebuddy" {
+        if let Some(session_id) = launch.req.session_id.as_deref() {
+            let idle = state.processes.4.lock().ok().and_then(|mut pool| {
+                let idle = pool.get_mut(session_id)?;
+                let resume = idle.resume.take().filter(|_| signature == Some(idle.signature));
+                Some((resume, idle.exited.clone()))
+            });
+            if let Some((resume, mut exited)) = idle {
+                if let (Some(resume), Some(payload)) = (resume, launch.built.stdin_payload.as_ref()) {
+                    let (accept, accepted) = tokio::sync::oneshot::channel();
+                    let turn = codebuddy::ResumeTurn {
+                        run_id: run_id.clone(),
+                        session_id: session_id.to_string(),
+                        // The launch payload starts with the one-time CLI handshake.
+                        payload: payload.rsplit('\n').next().unwrap_or(payload).to_owned(),
+                        killed: Arc::clone(&killed),
+                        reader_abort: Arc::clone(&reader_abort),
+                        comparison_model: launch.comparison_model.clone(),
+                        accept,
+                    };
+                    if resume.send(turn).is_ok() && accepted.await.is_ok() {
+                        cleanup_staged_files(&cleanup_files);
+                        return Ok(SendResult {
+                            run_id,
+                            session_id: Some(session_id.to_string()),
+                        });
+                    }
+                }
+                // Reap a stale process before resuming from disk.
+                if tokio::time::timeout(reader::READER_SETTLE_GRACE, exited.changed()).await.is_err() {
+                    cleanup_staged_files(&cleanup_files);
+                    return Err("Timed out waiting for the previous CodeBuddy process to exit".into());
+                }
+            }
+        }
+    }
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -1320,7 +1617,12 @@ async fn send_reserved(
         );
     }
 
-    let stderr_buf = spawn_stderr_capture(stderr);
+    let (stderr_buf, stderr_reset) = if signature.is_some() {
+        let (buffer, reset) = reader::spawn_reusable_stderr_capture(stderr);
+        (buffer, Some(reset))
+    } else {
+        (spawn_stderr_capture(stderr), None)
+    };
     let initial_model = if engine == "claude" {
         launch
             .req
@@ -1371,7 +1673,14 @@ async fn send_reserved(
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
-    let reader = tokio::spawn(run_reader(stdout, ctx));
+    let reader = tokio::spawn(run_process_reader(
+        stdout,
+        ctx,
+        signature.map(|signature| (signature, workspace_path)),
+        stderr_reset,
+        #[cfg(windows)]
+        agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
+    ));
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
     let _ = reader_abort.set(reader.abort_handle());
@@ -1389,11 +1698,13 @@ async fn send_reserved(
 /// and settles the turn itself (done/error + registry cleanup).
 async fn send_host_stream(
     state: &crate::AppState,
+    sink: Arc<event_sink::EventSink>,
     launch: Launch,
     engine: String,
     run_id: String,
     killed: Arc<std::sync::atomic::AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
 ) -> Result<SendResult, String> {
     let pid = next_virtual_pid();
     let entry = ChildEntry {
@@ -1414,7 +1725,7 @@ async fn send_host_stream(
     }
 
     let core = TurnCore {
-        sink: Arc::clone(&state.sink),
+        sink,
         registry: Arc::clone(&state.processes),
         engine_id: engine.clone(),
         run_id: run_id.clone(),
@@ -1463,13 +1774,23 @@ async fn send_host_stream(
             killed,
             pid,
         )),
-        "omp" => tokio::spawn(pi_family::omp_acp::run_acp_turn(
-            core,
-            launch.req,
-            launch.built,
-            killed,
-            pid,
-        )),
+        "omp" => match omp_daemon_spec {
+            Some(spec) => tokio::spawn(omp_daemon::run_daemon_turn(
+                core,
+                launch.req,
+                spec,
+                Arc::clone(&state.omp_daemon),
+                killed,
+                pid,
+            )),
+            None => tokio::spawn(pi_family::omp_acp::run_acp_turn(
+                core,
+                launch.req,
+                launch.built,
+                killed,
+                pid,
+            )),
+        },
         _ => unreachable!("send_host_stream only routes drives_own_transport engines: {engine}"),
     };
     let _ = reader_abort.set(task.abort_handle());
@@ -1478,11 +1799,21 @@ async fn send_host_stream(
         session_id: resume_session_id,
     })
 }
+#[tauri::command]
+pub async fn close_idle_codebuddy(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.processes.close_idle_codebuddy(&session_id);
+    Ok(())
+}
+
 /// Async + spawn_blocking: the kill waits for the Windows tree walk to
 /// finish (see `kill_process_group`), and a synchronous command would hold
 /// that wait on the UI thread — the app would visibly hitch on every Stop.
-#[tauri::command]
-pub async fn interrupt_session(
+/// Stops a run without needing an app handle, so tests with a mock runtime
+/// can drive the same path.
+pub async fn interrupt_run(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<bool, String> {
@@ -1490,6 +1821,16 @@ pub async fn interrupt_session(
     tauri::async_runtime::spawn_blocking(move || registry.kill(&session_id))
         .await
         .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn interrupt_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    // A client waiting over MCP must hear "stopped", not a plain done.
+    crate::mcp_server::note_interrupted(&app, &session_id);
+    interrupt_run(state, session_id).await
 }
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks
 /// before settling a run that went silent: a long command or a question
@@ -1501,8 +1842,16 @@ pub async fn live_runs(
 ) -> Result<Vec<String>, String> {
     Ok(state.processes.live_run_ids(&run_ids))
 }
+/// Live activity facts for the given runs (see `engine/activity.rs`): when
+/// the CLI last wrote output, whether a model response is open, which tools
+/// are running and the retry history. The run-status panel polls this only
+/// while it is open; runs the host no longer tracks are simply absent.
+#[tauri::command]
+pub async fn run_activity(run_ids: Vec<String>) -> Result<Vec<activity::RunActivity>, String> {
+    Ok(activity::snapshot(&run_ids))
+}
 /// Answer a pending question card. Multiple transports share this command:
-/// - claude (control protocol): the answers merge into the parked tool input
+/// - claude / codebuddy (control protocol): the answers merge into the parked tool input
 ///   and ride stdin as a `control_response`.
 /// - omp (rpc-ui): the parked value carries the dialog method; the answer is
 ///   an `extension_ui_response` frame on the CLI's stdin.
@@ -1538,6 +1887,26 @@ pub async fn answer_question(
         .get(&request_id)
         .cloned()
         .ok_or_else(|| "question is no longer pending".to_string())?;
+    // OMP's shared ACP daemon parks elicitations and permission asks: the
+    // reply goes to the daemon instance that issued it, never the registry
+    // stdin (the daemon outlives every run).
+    let omp_parked = if let Some(context) = input.get("ompAcpElicitation") {
+        Some((context, omp_daemon::answer_frame(context, answers.as_ref())?))
+    } else if let Some(context) = input.get("ompAcpPermission") {
+        Some((context, omp_daemon::permission_answer_frame(context, answers.as_ref())?))
+    } else {
+        None
+    };
+    if let Some((context, frame)) = omp_parked {
+        return state.omp_daemon.answer_parked_question(
+            context, &entry.run_id, request_id, frame, answers.is_some(),
+        ).await;
+    }
+    if input.get("claudePermission").is_some() {
+        return state.processes
+            .answer_tool_permission(&entry.run_id, request_id, answers.as_ref())
+            .await;
+    }
     if let Some(context) = input.get("kimiAcp") {
         let frame = kimi_acp::answer_frame(context, answers.as_ref())?;
         state
@@ -1645,14 +2014,46 @@ pub async fn answer_question(
     // opencode attached sessions park an answer context: the reply is an HTTP
     // POST to the managed server, not a stdin line.
     if let Some(opencode) = input.get("opencode") {
-        let origin = opencode
-            .get("origin")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "question answer context is missing the server origin".to_string())?;
+        let handle = opencode_server::ServerHandle::from_json(opencode)
+            .ok_or_else(|| "question answer context is missing the server endpoint".to_string())?;
         let directory = opencode
             .get("directory")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // v2 asks through `form.created`, which is answered field-by-field
+        // and cancelled with DELETE; v1 asks through the question routes.
+        if let (Some(form), Some(form_id), Some(native_session_id)) = (
+            opencode.get("form"),
+            opencode.get("formId").and_then(Value::as_str),
+            opencode.get("sessionID").and_then(Value::as_str),
+        ) {
+            let result = match answers.as_ref() {
+                None => {
+                    handle
+                        .delete(
+                            &format!("/api/session/{native_session_id}/form/{form_id}"),
+                            directory,
+                        )
+                        .await
+                }
+                Some(answers) => {
+                    let body = opencode_session::form_reply_body(form, answers)
+                        .ok_or_else(|| "question answer context is malformed".to_string())?;
+                    handle
+                        .post(
+                            &format!("/api/session/{native_session_id}/form/{form_id}/reply"),
+                            directory,
+                            Some(body),
+                        )
+                        .await
+                }
+            };
+            result?;
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id.as_str());
+            }
+            return Ok(());
+        }
         let request_id = opencode
             .get("requestId")
             .and_then(Value::as_str)
@@ -1662,24 +2063,20 @@ pub async fn answer_question(
         // 回答」并继续);否则 reply,answers 与 questions 同序。
         let result = match answers.as_ref() {
             None => {
-                opencode_server::post(
-                    origin,
-                    &format!("/question/{request_id}/reject"),
-                    directory,
-                    None,
-                )
-                .await
+                handle
+                    .post(&format!("/question/{request_id}/reject"), directory, None)
+                    .await
             }
             Some(answers) => {
                 let answers = opencode_session::reply_answers(&request, answers)
                     .ok_or_else(|| "question answer context is malformed".to_string())?;
-                opencode_server::post(
-                    origin,
-                    &format!("/question/{request_id}/reply"),
-                    directory,
-                    Some(serde_json::json!({ "answers": answers })),
-                )
-                .await
+                handle
+                    .post(
+                        &format!("/question/{request_id}/reply"),
+                        directory,
+                        Some(serde_json::json!({ "answers": answers })),
+                    )
+                    .await
             }
         };
         // A failed post must surface: the frontend keeps the card pending on
@@ -1725,6 +2122,18 @@ pub async fn answer_question(
         }
         return Ok(());
     }
+    if let Some(context) = input.get("codebuddyQuestion") {
+        let frame = codebuddy::question_response(&request_id, context, answers)?;
+        state
+            .processes
+            .write_line(&session_id, frame.to_string())
+            .await?;
+        if let Ok(mut questions) = entry.questions.lock() {
+            questions.remove(&request_id);
+        }
+        return Ok(());
+    }
+    let input = input.get("claudeQuestion").cloned().unwrap_or(input);
     let mut updated = match input {
         Value::Object(map) => map,
         // Defensive: a non-object input cannot merge answers; rebuild the
@@ -1932,6 +2341,11 @@ pub async fn respond_plan_review(
     Ok(PlanRespondOutcome::Applied { review })
 }
 
+#[tauri::command]
+pub async fn list_pending_plan_reviews(state: tauri::State<'_, crate::AppState>) -> Result<Vec<PlanReview>, String> {
+    plan_review::list_pending_reviews(&state.db)
+}
+
 /// 计划审批历史(重启后历史页加载):按 planId/revision 主键去重,随会话
 /// 删除清理。前端 localStorage 不是审批权威。
 #[tauri::command]
@@ -2086,6 +2500,7 @@ mod codebuddy_launch_tests {
             None,
             None,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(launch.req.model, None);
@@ -2186,6 +2601,7 @@ mod permission_tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         }
     }
 
@@ -2234,6 +2650,55 @@ mod permission_tests {
         assert!(pi_family::omp().build_command(&request, "omp").is_err());
         request.computer_use = Some(true);
         assert!(pi_family::pi().build_command(&request, "pi").is_err());
+    }
+
+    /// 纯文本轮次（插件介绍翻译）：claude 必须卸掉全部内置工具、不连 MCP、
+    /// 不预批任何工具、不落盘会话。
+    #[test]
+    fn claude_no_tools_launch_strips_tools_and_mcp() {
+        let mut request = req(Some("bypass"));
+        request.no_tools = true;
+        let args = argv(&claude::ClaudeEngine::new(), &request);
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        for forbidden in [
+            "--allowedTools",
+            "--mcp-config",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+        ] {
+            assert!(!args.contains(&forbidden.to_string()), "{forbidden} in {args:?}");
+        }
+    }
+
+    #[test]
+    fn pi_no_tools_launch_disables_tools_mcp_and_extensions() {
+        let mut request = req(None);
+        request.no_tools = true;
+        let args = argv(&pi_family::pi(), &request);
+        for flag in ["--no-tools", "--no-mcp", "--no-extensions", "--no-session"] {
+            assert!(args.contains(&flag.to_string()), "{flag} missing from {args:?}");
+        }
+        assert!(!args.contains(&"--extension".to_string()));
+        assert!(!args.contains(&"--tools".to_string()));
+        assert!(!pi_family::loads_served_model_bridge("pi", &request));
+    }
+
+    #[test]
+    fn no_tools_is_refused_where_it_cannot_be_honored() {
+        let mut request = req(None);
+        request.no_tools = true;
+        assert!(pi_family::omp().build_command(&request, "omp").is_err());
+        request.allowed_tools = Some(vec!["read".into()]);
+        assert!(pi_family::pi().build_command(&request, "pi").is_err());
+        for engine in ["codex", "grok", "kimi", "opencode", "codebuddy", "omp", "agy"] {
+            let engine_impl = engine_by_id(engine).unwrap();
+            assert!(!engine_impl.supports_no_tools(), "{engine} claims tool-less support");
+        }
+        assert!(engine_by_id("claude").unwrap().supports_no_tools());
+        assert!(engine_by_id("pi").unwrap().supports_no_tools());
     }
 
     #[test]
@@ -2982,7 +3447,7 @@ mod retry_lifecycle_tests {
             #[cfg(windows)]
             _tree_guard: None,
         };
-        run_reader(stdout, ctx).await;
+        reader::run_reader(stdout, ctx).await;
         let events = std::mem::take(&mut *emitter.0.lock().unwrap());
         events
     }
@@ -3032,7 +3497,7 @@ mod retry_lifecycle_tests {
             #[cfg(windows)]
             _tree_guard: None,
         };
-        run_reader(stdout, ctx).await;
+        reader::run_reader(stdout, ctx).await;
         let events = std::mem::take(&mut *emitter.0.lock().unwrap());
         let last = events.last().unwrap();
         assert_eq!(last["kind"], "error");
@@ -3548,7 +4013,7 @@ mod retry_lifecycle_tests {
         };
         // Unbounded on the old EOF-only reader: the sleep holds the pipe
         // for 600s. POST_EXIT_DRAIN settles this in well under a second.
-        tokio::time::timeout(std::time::Duration::from_secs(5), run_reader(stdout, ctx))
+        tokio::time::timeout(std::time::Duration::from_secs(5), reader::run_reader(stdout, ctx))
             .await
             .expect("reader must settle after child exit, not park on the held pipe");
         let events = std::mem::take(&mut *emitter.0.lock().unwrap());
@@ -3568,6 +4033,22 @@ mod retry_lifecycle_tests {
         );
     }
 }
+#[cfg(test)]
+mod native_compact_tests {
+    use super::*;
+
+    /// Off #1623: the host's compact entry is a driver command only where the
+    /// engine has one. Everything else must keep receiving the user's prompt.
+    #[test]
+    fn only_engines_with_a_native_compact_command_take_the_flag() {
+        assert!(honors_native_compact("omp"));
+        assert!(honors_native_compact("codex"));
+        for engine in ["claude", "pi", "grok", "kimi", "opencode", "qoder"] {
+            assert!(!honors_native_compact(engine), "{engine}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod codex_home_bin_tests {
     use super::*;
@@ -3650,6 +4131,7 @@ mod plan_respond_tests {
             relay: crate::relay::RelayState::default(),
             dsh_host: Arc::new(crate::dsh_host::DshHostState::default()),
             opencode_server: Arc::new(opencode_server::OpencodeServerState::default()),
+            omp_daemon: Arc::new(omp_daemon::OmpDaemonState::default()),
             worktree_creations: crate::git_worktree::CreationRegistry::default(),
         });
         (app, db)

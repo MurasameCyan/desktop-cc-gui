@@ -6,7 +6,7 @@
  * 插件仓用法（包未发布 npm 前的过渡方案）：复制本文件为插件仓的
  * `src/ccgui-plugin.d.ts`，首行版本戳必须与所用宿主 SDK 一致。
  *
- * @ccgui/plugin-sdk v0.3.25
+ * @ccgui/plugin-sdk v0.3.27
  */
 
 /** 宿主实现的 SDK 契约版本。 */
@@ -473,6 +473,14 @@ export interface FileChangedEvent extends NormalizedRuntimeEventBase {
   /** `touched`（适配器可确定的最弱事实）：引擎报告了针对该路径的修改类
    *  工具调用；不断言是创建、修改还是删除。 */
   change: "created" | "modified" | "deleted" | "touched";
+  /** 可选的展示用改动预览：优先引擎结果里的 `details.perFileResults[].diff`
+   *  或 `details.diff`，否则在单文件调用中取工具调用参数里的 patch / patch
+   *  原文（apply_patch / OMP hashline 的 `input`）/ 新内容 / old→new 文本，
+   *  按固定上限截断（不是可直接应用的 patch）。
+   *  缺失 = 引擎没有提供可展示的改动内容（例如结果只回报路径，或无逐文件
+   *  diff 的多文件调用）。
+   *  同一工具调用的参数与结果分两条消息到达时，由宿主按 toolCallId 关联。 */
+  preview?: string;
 }
 /** 引擎已发起该命令：本事件不含结果，退出码未知；结果由同一工具行的
  *  command-finished 声明。 */
@@ -609,6 +617,19 @@ export interface PluginAssets {
 
 /** 插件唯一能力门面（plan §5.2）。每个 register* 需要对应权限声明，
  *  返回 Disposer；未显式回收也由宿主 disposer 栈兜底。 */
+/** 插件向 MCP 服务开放的一个工具（`ctx.mcp.registerTool`，0.3.28 起）。 */
+export interface PluginMcpToolDef {
+  /** 工具名的后半段：小写字母开头，只含小写字母、数字和下划线，最长 40。 */
+  key: string;
+  /** 给调用方（外部应用里的模型）看的说明：做什么、何时用、返回什么。 */
+  description: string;
+  /** 参数的 JSON Schema，根须是 `{ type: "object" }`；缺省为不收参数。 */
+  inputSchema?: Record<string, unknown>;
+  /** 参数来自外部应用、未经校验，插件自己校验。返回值须能 JSON 序列化，
+   *  原样交给调用方；抛错时以错误消息作为失败结果。 */
+  run(args: Record<string, unknown>): unknown;
+}
+
 export interface PluginContext {
   pluginId: string;
   version: string;
@@ -826,9 +847,9 @@ export interface PluginContext {
      *  该轮最终用量——claude/grok 等只经 Done 上报用量的引擎由此对插件
      *  可见）；`session://activated`（0.3.8 起，活动会话切换，payload
      *  `{ engine, sessionId, provider, model }`——provider/model 自 0.3.24 起：
-     *  provider 为会话所用渠道 id，引擎使用自身配置时为 null；model 为输入框
-     *  显示的模型（picker 选择器如 `deepseek/deepseek-flash`，或引擎回报的
-     *  实际模型），CLI 默认且无记录时为 null；pending 标签 sessionId 为
+     *  provider 为会话所用渠道 id，引擎使用自身配置时为 null；model 为会话
+     *  选择器（如 `deepseek/deepseek-flash`）或引擎回报的实际模型，可能与输入框
+     *  的下一次请求选择器不同，CLI 默认且无记录时为 null；pending 标签 sessionId 为
      *  null，无活动标签时全为 null）；`session://selection-changed`（0.3.24
      *  起，当前会话的 provider/model 变化时发出，无论来自输入框选择、设置页
      *  改默认渠道、历史加载、其他窗口还是引擎回报；同值不重发，切换会话只发
@@ -922,6 +943,8 @@ export interface PluginContext {
    *  engine/sessionId/workspacePath 的外部行被丢弃。返回 Disposer,插件
    *  卸载时自动注销。 */
   sessions: {
+    /** 是否支持续接已有原生会话（0.3.26 起）；旧宿主不提供此标记。 */
+    readonly supportsResume: boolean;
     selectSession(engine: string, sessionId: string, workspacePath: string): Promise<void>;
     /** 请求宿主立即刷新会话目录（侧栏/标签页），0.3.7 起。
      *  插件绕过宿主直写会话数据（如 sqlite custom_title、转录 title 行）后
@@ -934,7 +957,9 @@ export interface PluginContext {
     /** 把一个 AI 轮次跑成**宿主聊天会话**(0.3.18 起,权限 host:session):
      *  会话立刻出现在侧栏(带运行中状态,不需要手动同步),打开就是实时流式
      *  输出;停止既能在聊天里点,也能用 interruptRun。会话挂在 workspacePath
-     *  工作区下,模型/强度/渠道只覆盖这一轮,不动用户的全局默认。
+     *  工作区下；新建轮次可覆盖模型/强度/渠道，不动用户的全局默认，续接轮次沿用已有会话的选择。
+     *  续接忽略 model / effort / providerId 覆盖，并切回该会话；只应由用户
+     *  主动操作触发，不用于定时或后台任务。
      *
      *  与 ctx.agent.start 的分工:那个是插件自有的后台轮次(事件只回插件,
      *  不进聊天);这个就是「像用户自己发了一条」。需要用户看得见、随时
@@ -945,6 +970,12 @@ export interface PluginContext {
      *  { runId, sessionId, engine, workspacePath, kind: "done" | "error", error }。
      *  被用户/插件中断的轮次同样以 done 收尾。 */
     startRun(def: {
+      /** 0.3.26 起：续接已有原生会话；省略或 null 时创建新会话。
+       * 引擎与工作区必须匹配；正在运行或加载、目标不存在、历史读取失败时拒绝，
+       * 不创建替代会话。宿主切回聊天并恢复历史后发送，沿用会话的模型、渠道与推理强度，
+       * 忽略本轮 model / effort / providerId 覆盖。续接只应由用户主动操作触发，
+       * 不应用于定时或后台任务，以免切走用户当前画面。 */
+      sessionId?: string | null;
       engine: string;
       prompt: string;
       /** 会话所属工作区路径(如某个 worktree)。 */
@@ -956,10 +987,10 @@ export interface PluginContext {
       /** 本轮渠道 id(catalog 的 providers[].id)。 */
       providerId?: string | null;
     }): Promise<{ runId: string; sessionId: string | null }>;
-    /** 停止 startRun 起的轮次(等价于聊天里的停止按钮)。只允许停止本插件
-     *  startRun 起的、仍在运行的轮次：没有匹配的在跑轮次会以 rejection 失败，
-     *  不会误停用户或其他插件的会话；`sessionId: null` 匹配本插件在该引擎+工作
-     *  区里的任意在跑轮次（原生 id 可能在 startRun 返回后才 announce）。 */
+    /** 停止本插件通过 startRun 启动的在跑轮次（等价于聊天里的停止按钮）。
+     *  省略 sessionId 或传 null 时，停止本插件在该引擎与工作区下的全部在跑轮次；
+     *  提供 ID 时去除首尾空白并停止匹配的会话，拒绝空白 ID。
+     *  尚未获得原生会话 ID 时按轮次 ID 停止。无匹配轮次时拒绝。 */
     interruptRun(def: {
       engine: string;
       workspacePath: string;
@@ -1032,6 +1063,13 @@ export interface PluginContext {
       requestId?: string;
     }): Promise<{ runId: string; sessionId: string | null }>;
     interrupt(runId: string): Promise<boolean>;
+  };
+  /** 向本机「设置 → MCP 服务」开放工具（权限 `mcp:tool`，0.3.28 起）：
+   *  用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）能列出并调用
+   *  它们，对外名为 `<pluginId>__<key>`。工具在桌面窗口里执行；同一 key
+   *  重新注册即覆盖，插件卸载时自动撤下。 */
+  mcp: {
+    registerTool(def: PluginMcpToolDef): Disposer;
   };
   bridge: {
     /** 通用能力出口（0.3.0 起；旧的 `cmd:<command>` 逐命令授权机制已删除）。

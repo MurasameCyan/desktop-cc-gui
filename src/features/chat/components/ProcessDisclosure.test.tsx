@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import * as clipboard from "@/lib/clipboard";
 import { ProcessDisclosure } from "./ProcessDisclosure";
 import type { ProcessItem } from "./timeline-rows";
 import { StepRow } from "@/components/application/task-list/task-list";
@@ -75,7 +76,8 @@ async function render(
       <ProcessDisclosure
         items={items}
         autoExpand={props.autoExpand ?? true}
-        turnLive={props.turnLive}
+        // Content tests render the live tail; fold tests pass turnLive explicitly.
+        turnLive={props.turnLive ?? true}
         answered={props.answered}
         thinkingAutoCollapse={props.thinkingAutoCollapse}
         processId={1}
@@ -147,8 +149,9 @@ describe("ProcessDisclosure bounded history", () => {
   it("keeps whole-group search matches while only the selected page has DOM text", async () => {
     const items = tools(120);
     await render(items);
-    expect(findTimelineMatches([{ kind: "process", firstSeq: 1, items }], "中文")).toHaveLength(120);
-    const toolMatches = findTimelineMatches([{ kind: "process", firstSeq: 1, items }], items[0].text);
+    const rows = [{ kind: "process" as const, firstSeq: 1, lastSeq: items.length, items }];
+    expect(findTimelineMatches(rows, "中文")).toHaveLength(120);
+    const toolMatches = findTimelineMatches(rows, items[0].text);
     expect(toolMatches).toHaveLength(1);
     expect(toolMatches[0].rowIndex).toBe(0);
     expect(container.textContent).not.toContain(items[0].text);
@@ -314,6 +317,171 @@ describe("ProcessDisclosure tool args", () => {
     expect(container.textContent).toContain("执行结果");
 
     expect(container.textContent).toContain("On branch main");
+  });
+
+  it("caps oversized bash output on expand and reveals full text on demand", async () => {
+    const bigOutput = "A".repeat(40_000) + "__TAIL_MARKER__";
+    const bashItem: ProcessItem = {
+      type: "tool",
+      text: "Bash",
+      args: { command: "cat huge.log" },
+      result: { stdout: bigOutput, stderr: "" },
+    };
+    await render([bashItem]);
+
+    const toggle = [...container.querySelectorAll("button")].find((el) =>
+      el.getAttribute("aria-label")?.includes("展开工具参数"),
+    );
+    expect(toggle).toBeTruthy();
+    await act(async () => {
+      toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(container.textContent).not.toContain("__TAIL_MARKER__");
+    expect(container.textContent).toContain("已截断显示前");
+
+    const showAll = [...container.querySelectorAll("button")].find((el) =>
+      el.textContent?.includes("显示全部"),
+    );
+    expect(showAll).toBeTruthy();
+    await act(async () => {
+      showAll!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("__TAIL_MARKER__");
+  });
+
+  it("reuses edit rows without caching another tool's fallback path", async () => {
+    const args = { old_string: "before", new_string: "after" };
+    await render([
+      { type: "tool", text: "Edit", path: "src/first.ts", args },
+      { type: "tool", text: "Edit", path: "src/second.ts", args },
+    ]);
+    await clickButton("展开工具参数");
+    await clickButton("展开工具参数");
+    const headers = container.querySelectorAll("span.truncate[title]");
+    expect(Array.from(headers, el => el.textContent)).toEqual(["src/first.ts", "src/second.ts"]);
+  });
+
+  it("copies the full edit and retains leading empty context when expanding", async () => {
+    const old_string = "\n" + "行\r\n".repeat(400) + "最后一行";
+    const new_string = "🙂\n" + old_string;
+    await render([{ type: "tool", text: "Edit", args: { old_string, new_string } }]);
+    await clickButton("展开工具参数");
+    expect(container.textContent).toContain("+1");
+    expect(container.textContent).not.toContain("-1");
+    expect(container.textContent).not.toContain("最后一行");
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    try {
+      await clickButton(i18n.t("chat.copy"));
+      expect(copy).toHaveBeenCalledExactlyOnceWith(new_string);
+    } finally {
+      copy.mockRestore();
+    }
+    await clickButton(i18n.t("chat.toolPayloadShowAll"));
+    expect(container.textContent).toContain("最后一行");
+    expect(container.textContent).not.toContain("-1");
+  });
+
+  it("caps oversized diff previews and expands all lines on click", async () => {
+    const content = Array.from({ length: 450 }, (_, i) => `line-${i}`).join("\n");
+    const editItem: ProcessItem = {
+      type: "tool",
+      text: "Write",
+      path: "src/big.ts",
+      args: { file_path: "src/big.ts", content },
+    };
+    await render([editItem]);
+
+    const toggle = [...container.querySelectorAll("button")].find((el) =>
+      el.getAttribute("aria-label")?.includes("展开工具参数"),
+    );
+    await act(async () => {
+      toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(container.textContent).toContain("line-0");
+    expect(container.textContent).not.toContain("line-449");
+    expect(container.textContent).toContain("已显示前 400 行差异");
+
+    const showAll = [...container.querySelectorAll("button")].find((el) =>
+      el.textContent?.includes("显示全部"),
+    );
+    await act(async () => {
+      showAll!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("line-449");
+  });
+});
+
+describe("ProcessDisclosure tool-only expansion", () => {
+  it("keeps tools visible while running and folds when the answer starts", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    items.push(...tools(1));
+    await render([...items], { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    await render(items, { turnLive: true, answered: true });
+    expect(headerExpanded()).toBe(false);
+    await render(items, { turnLive: false, answered: true });
+    expect(headerExpanded()).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(headerExpanded()).toBe(true);
+  });
+
+  it("folds tools when the turn ends without answer text", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    await render(items, { turnLive: false });
+    expect(headerExpanded()).toBe(false);
+  });
+
+  it("keeps tools expanded when automatic collapse is disabled", async () => {
+    const items = tools(10);
+    await render(items, { turnLive: true, thinkingAutoCollapse: false });
+    await render(items, { turnLive: true, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
+    await render(items, { turnLive: false, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
+  });
+
+  it.each([false, true])("preserves the user's expanded choice: %s", async (expanded) => {
+    const items = tools(10);
+    await render(items, { turnLive: true });
+    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    if (expanded) {
+      await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    }
+    await render(items, { turnLive: true, answered: true });
+    expect(headerExpanded()).toBe(expanded);
+    await render(items, { turnLive: false, answered: true });
+    expect(headerExpanded()).toBe(expanded);
+  });
+});
+
+describe("ProcessDisclosure remount", () => {
+  async function remount(items: ProcessItem[], props: Parameters<typeof render>[1]) {
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(items, props);
+  }
+
+  it("comes back folded once its answer started or its turn settled", async () => {
+    // Virtualized scroll, keep-alive eviction, or a reveal after the turn
+    // finished in the background all mount the row fresh.
+    for (const items of [tools(3), [{ type: "thinking", text: "先分析需求" } as ProcessItem]]) {
+      await remount(items, { turnLive: true, answered: true });
+      expect(headerExpanded()).toBe(false);
+      await remount(items, { turnLive: false });
+      expect(headerExpanded()).toBe(false);
+    }
+  });
+
+  it("comes back open while it is the running tail or auto-collapse is off", async () => {
+    await remount(tools(3), { turnLive: true });
+    expect(headerExpanded()).toBe(true);
+    await remount(tools(3), { turnLive: false, answered: true, thinkingAutoCollapse: false });
+    expect(headerExpanded()).toBe(true);
   });
 });
 

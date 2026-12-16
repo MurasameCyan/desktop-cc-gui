@@ -3,15 +3,25 @@ import { useVirtualizer, type ReactVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import ArrowLeft from "lucide-react/dist/esm/icons/arrow-left";
 import { IconButton } from "@/components/base/buttons/icon-button";
-import { ipc, type GitFileEntry, type GitStatus } from "@/lib/ipc";
+import { EmptyState } from "@/components/base/empty-state";
+import { ImageLightbox } from "@/components/base/image-lightbox";
+import {
+  ipc,
+  type GitFileEntry,
+  type GitImageDiff,
+  type GitStatus,
+} from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { cx } from "@/utils/cx";
-import type { DiffTarget } from "./store";
+import { useGitStore, type DiffTarget } from "./store";
 
 /* -------------------------------------------------------------------------- */
 
 const DIFF_TRUNCATE_LINES = 2000;
 const DIFF_VIRTUALIZE_LINES = 500;
+
+/** Mirrors `files::is_image` in the backend, which also serves the bytes. */
+const IMAGE_FILE_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico)$/i;
 
 export function DiffView({
   workspacePath,
@@ -25,35 +35,62 @@ export function DiffView({
   onBack: () => void;
 }) {
   const [diffText, setDiffText] = useState<string | null>(null);
+  const [imageDiff, setImageDiff] = useState<GitImageDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const checkedTarget = useRef<DiffTarget | null>(null);
+  const isImage = IMAGE_FILE_RE.test(target.file);
 
-  // Reload when the target changes or when THIS file's status row changes
-  // (stage/unstage flips its list membership, edits move add/del counts).
-  // Depending on the whole `status` object reloaded the diff on every
-  // background poll refresh — a new object each time — even when this file
-  // was untouched.
-  const entry = findStatusEntry(status, target);
+  // Each row click supplies a new target. Background status refreshes keep
+  // that target, so only changes to this file's side or stats reload it.
+  const { staged, entry } = useMemo(() => resolveDiffEntry(status, target), [status, target]);
   const entrySig = entrySignature(entry);
+  const statusError = useGitStore((s) => s.errorByWorkspace[workspacePath]);
 
   useEffect(() => {
     let cancelled = false;
     setError(null);
-    ipc
-      .gitDiff(workspacePath, target.file, target.staged)
-      .then((text) => {
-        if (!cancelled) setDiffText(text);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(errorText(err));
-      });
+    // Binary images have no meaningful patch text — libgit2 only reports
+    // "Binary files … differ" — so fetch both revisions as data URLs.
+    if (isImage) {
+      setImageDiff(null);
+      ipc
+        .gitDiffImages(workspacePath, target.file, staged)
+        .then((sides) => {
+          if (!cancelled) setImageDiff(sides);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) setError(errorText(err));
+        });
+    } else if (!entrySig && checkedTarget.current === target) {
+      // The status check removed this row (or reported an error).
+      setDiffText("");
+    } else {
+      setDiffText(null);
+      ipc
+        .gitDiff(workspacePath, target.file, staged)
+        .then(async (text) => {
+          if (cancelled) return;
+          // An external stage or commit can invalidate the cached row.
+          // Check once per click, even if the refreshed row still has no patch.
+          if (!text && entrySig && checkedTarget.current !== target) {
+            checkedTarget.current = target;
+            await useGitStore.getState().refresh(workspacePath, true);
+          }
+          if (!cancelled) setDiffText(text);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) setError(errorText(err));
+        });
+    }
     return () => {
       cancelled = true;
     };
-  }, [workspacePath, target.file, target.staged, entrySig]);
+  }, [workspacePath, target, staged, entrySig, isImage]);
 
   const { lines, truncated } = useMemo<{ lines: AnnotatedLine[] | null; truncated: boolean }>(() => {
     if (diffText === null) return { lines: null, truncated: false };
+    if (!diffText) return { lines: [], truncated: false };
     const all = diffText.split("\n");
     const over = all.length > DIFF_TRUNCATE_LINES;
     return { lines: annotateDiff(over ? all.slice(0, DIFF_TRUNCATE_LINES) : all), truncated: over };
@@ -70,16 +107,21 @@ export function DiffView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <DiffViewHeader file={target.file} staged={target.staged} onBack={onBack} />
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
-        <DiffContent
-          error={error}
-          lines={lines}
-          truncated={truncated}
-          virtualize={virtualize}
-          rowVirtualizer={rowVirtualizer}
-        />
-      </div>
+      <DiffViewHeader file={target.file} staged={staged} onBack={onBack} />
+      {isImage ? (
+        <ImageDiffBody file={target.file} sides={imageDiff} error={error} />
+      ) : (
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
+          <DiffContent
+            error={error ?? (lines?.length === 0 ? statusError : null)}
+            clean={status !== undefined && !entry}
+            lines={lines}
+            truncated={truncated}
+            virtualize={virtualize}
+            rowVirtualizer={rowVirtualizer}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -119,12 +161,14 @@ function DiffViewHeader({
 /** Error / loading / virtualized / plain render branches of the diff body. */
 function DiffContent({
   error,
+  clean,
   lines,
   truncated,
   virtualize,
   rowVirtualizer,
 }: {
   error: string | null;
+  clean: boolean;
   lines: AnnotatedLine[] | null;
   truncated: boolean;
   virtualize: boolean;
@@ -134,9 +178,13 @@ function DiffContent({
   return (
     <>
       {error ? (
-        <p className="p-3 text-xs text-text-error-primary">{error}</p>
+        <p role="alert" className="p-3 text-xs text-text-error-primary">{error}</p>
       ) : lines === null ? (
         <p className="p-3 text-body-medium text-text-tertiary">{t("common.loading")}</p>
+      ) : lines.length === 0 ? (
+        <EmptyState className="h-full p-3 text-center text-body-medium" role="status">
+          {clean ? t("git.noChanges") : t("git.diffUnavailable")}
+        </EmptyState>
       ) : virtualize ? (
         <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
           {rowVirtualizer.getVirtualItems().map((row) => (
@@ -172,21 +220,104 @@ function DiffContent({
   );
 }
 
+/** Before / after image preview. Sides that do not exist in a revision are
+ *  dropped, so a newly added image shows one pane, not an empty compare. */
+function ImageDiffBody({
+  file,
+  sides,
+  error,
+}: {
+  file: string;
+  sides: GitImageDiff | null;
+  error: string | null;
+}) {
+  const { t } = useTranslation();
+  const [zoom, setZoom] = useState<{ src: string; label: string } | null>(null);
+
+  if (error) {
+    return <p className="p-3 text-xs text-text-error-primary">{error}</p>;
+  }
+  if (sides === null) {
+    return <p className="p-3 text-body-medium text-text-tertiary">{t("common.loading")}</p>;
+  }
+  const both = sides.old !== null && sides.new !== null;
+  const panes: { key: string; label: string; src: string }[] = [];
+  if (sides.old !== null) {
+    panes.push({
+      key: "old",
+      label: both ? t("git.imageBefore") : t("git.deleted"),
+      src: sides.old,
+    });
+  }
+  if (sides.new !== null) {
+    panes.push({
+      key: "new",
+      label: both ? t("git.imageAfter") : t("git.newFile"),
+      src: sides.new,
+    });
+  }
+  if (panes.length === 0) {
+    return <p className="p-3 text-body-medium text-text-tertiary">{t("git.noChanges")}</p>;
+  }
+
+  return (
+    <>
+      <div className="flex min-h-0 flex-1 gap-2 p-2">
+        {panes.map((pane) => (
+          <div
+            key={pane.key}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-separator-border bg-background-secondary-default"
+          >
+            <div className="shrink-0 border-b border-separator-border px-2 py-1 text-caption-1-medium text-text-tertiary">
+              {pane.label}
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto p-2">
+              <button
+                type="button"
+                onClick={() => setZoom({ src: pane.src, label: pane.label })}
+                aria-label={`${pane.label}: ${file}`}
+                title={t("chat.zoomIn")}
+                className="flex h-full w-full cursor-zoom-in items-center justify-center"
+              >
+                <img
+                  src={pane.src}
+                  alt=""
+                  className="max-h-full max-w-full object-contain"
+                />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {zoom && (
+        <ImageLightbox
+          src={zoom.src}
+          name={`${zoom.label} · ${file}`}
+          onClose={() => setZoom(null)}
+        />
+      )}
+    </>
+  );
+}
+
 interface AnnotatedLine {
   text: string;
   oldNo: number | null;
   newNo: number | null;
 }
 
-/** The status row for the diff target: staged list, else unstaged/untracked. */
-function findStatusEntry(
+/** Follow a file moved between groups. A partially staged file has two
+ *  different patches, so the clicked side always wins when it still exists. */
+function resolveDiffEntry(
   status: GitStatus | undefined,
   target: DiffTarget,
-): GitFileEntry | undefined {
-  return target.staged
-    ? status?.staged.find((e) => e.path === target.file)
-    : (status?.unstaged.find((e) => e.path === target.file) ??
-        status?.untracked.find((e) => e.path === target.file));
+): { staged: boolean; entry: GitFileEntry | undefined } {
+  const matches = (e: GitFileEntry) => e.path === target.file;
+  const staged = status?.staged.find(matches);
+  const worktree = status?.unstaged.find(matches) ?? status?.untracked.find(matches);
+  if (staged && (target.staged || !worktree)) return { staged: true, entry: staged };
+  if (worktree) return { staged: false, entry: worktree };
+  return { staged: target.staged, entry: undefined };
 }
 
 /** Changes when the file's status row does — used to retrigger the diff load. */

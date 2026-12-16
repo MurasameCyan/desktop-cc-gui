@@ -172,6 +172,23 @@ struct SessionIdArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PrewarmOmpArgs {
+    workspace_path: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    permission: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    memory_bot: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunIdsArgs {
     run_ids: Vec<String>,
 }
@@ -189,6 +206,8 @@ struct AnswerQuestionArgs {
 struct EngineArgs {
     engine: String,
     workspace: Option<String>,
+    #[serde(default)]
+    force: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -251,6 +270,12 @@ struct LoadSessionPageArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LoadSessionImageArgs {
+    reference: String,
+    full: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LoadRemoteSessionPageArgs {
     workspace_path: String,
     engine: String,
@@ -310,6 +335,14 @@ struct RecordAcceptedFrameArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RecordAcceptedFramesArgs {
+    engine: String,
+    session_id: String,
+    frames: Vec<String>,
+    workspace_path: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ArchiveSessionArgs {
     session: crate::history::SessionMeta,
 }
@@ -359,6 +392,7 @@ struct ListDirArgs {
 #[serde(rename_all = "camelCase")]
 struct PathArgs {
     path: String,
+    encoding: Option<String>,
     /// Optional workspace meta passthrough (plugin workspaces.add keeps
     /// transport descriptions alive on the web runtime too).
     meta: Option<serde_json::Value>,
@@ -509,6 +543,9 @@ struct SetWorkspaceGroupArgs {
 struct WriteFileArgs {
     path: String,
     content: String,
+    encoding: Option<String>,
+    bom: Option<bool>,
+    line_ending: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -759,6 +796,16 @@ pub(super) async fn dispatch(
         }
         // settings
         "get_app_settings" => ser(crate::settings::get_app_settings()),
+        "set_workspace_default_engine" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                workspace_id: String,
+                engine: String,
+            }
+            let a: Args = parse_args(&raw)?;
+            ser(crate::settings::set_workspace_default_engine(app.clone(), a.workspace_id, a.engine))
+        }
         "update_app_settings" => {
             let a: UpdateSettingsArgs = parse_args(&raw)?;
             ser(crate::settings::update_app_settings_merged(
@@ -789,15 +836,43 @@ pub(super) async fn dispatch(
             )
             .await)
         }
+        "close_idle_codebuddy" => {
+            let a: SessionIdArgs = parse_args(&raw)?;
+            ser(crate::engine::close_idle_codebuddy(app.state(), a.session_id).await)
+        }
+        "prewarm_omp_session" => {
+            let a: PrewarmOmpArgs = parse_args(&raw)?;
+            ser(crate::engine::prewarm_omp_session(
+                app.state(),
+                a.workspace_path,
+                a.session_id,
+                a.model,
+                a.effort,
+                a.permission,
+                a.provider_id,
+                a.memory_bot,
+            )
+            .await)
+        }
+        "close_omp_session" => {
+            let a: SessionIdArgs = parse_args(&raw)?;
+            ser(crate::engine::close_omp_session(app.state(), a.session_id).await)
+        }
         "interrupt_session" => {
             let a: SessionIdArgs = parse_args(&raw)?;
-            ser(crate::engine::interrupt_session(app.state(), a.session_id).await)
+            ser(crate::engine::interrupt_session(app.clone(), app.state(), a.session_id).await)
         }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".
         "live_runs" => {
             let a: RunIdsArgs = parse_args(&raw)?;
             ser(crate::engine::live_runs(app.state(), a.run_ids).await)
+        }
+        // Run-status panel: read-only facts about runs the client already
+        // observes (timestamps, tool names, retry reasons), same as desktop.
+        "run_activity" => {
+            let a: RunIdsArgs = parse_args(&raw)?;
+            ser(crate::engine::run_activity(a.run_ids).await)
         }
         // The remote UI renders the same AskUserQuestion card as the desktop
         // (events already reach it); without this case its 提交/忽略 buttons
@@ -812,7 +887,10 @@ pub(super) async fn dispatch(
         "list_engines" => ser(crate::engine::list_engines().await),
         "list_engine_models" => {
             let a: EngineArgs = parse_args(&raw)?;
-            ser(crate::engine::models::list_engine_models(app.state(), a.engine, a.workspace).await)
+            ser(
+                crate::engine::models::list_engine_models(app.state(), a.engine, a.workspace, a.force)
+                    .await,
+            )
         }
         // Plugin model discovery is safe for remote hosts: the desktop that
         // owns the engines performs the authoritative probes and re-checks
@@ -933,6 +1011,10 @@ pub(super) async fn dispatch(
                 a.force_reload,
             )
             .await)
+        }
+        "load_session_image" => {
+            let a: LoadSessionImageArgs = parse_args(&raw)?;
+            ser(crate::history::reader::load_session_image(a.reference, a.full).await)
         }
         "load_remote_session_page" => {
             let a: LoadRemoteSessionPageArgs = parse_args(&raw)?;
@@ -1068,6 +1150,17 @@ pub(super) async fn dispatch(
             )
             .await)
         }
+        "record_accepted_internal_frames" => {
+            let a: RecordAcceptedFramesArgs = parse_args(&raw)?;
+            ser(crate::history::reader::record_accepted_internal_frames(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.frames,
+                a.workspace_path,
+            )
+            .await)
+        }
         "list_workspaces" => ser(crate::history::reader::list_workspaces(app.state()).await),
         "reorder_workspaces" => {
             let a: IdsArgs = parse_args(&raw)?;
@@ -1106,11 +1199,21 @@ pub(super) async fn dispatch(
         }
         "read_file" => {
             let a: PathArgs = parse_args(&raw)?;
-            ser(crate::files::read_file(app.state(), a.path).await)
+            ser(crate::files::read_file(app.state(), a.path, a.encoding).await)
         }
         "write_file" => {
             let a: WriteFileArgs = parse_args(&raw)?;
-            ser(crate::files::write_file(app.state(), a.path, a.content).await)
+            ser(
+                crate::files::write_file(
+                    app.state(),
+                    a.path,
+                    a.content,
+                    a.encoding,
+                    a.bom,
+                    a.line_ending,
+                )
+                .await,
+            )
         }
         "create_dir" => {
             let a: PathArgs = parse_args(&raw)?;
@@ -1326,6 +1429,10 @@ pub(super) async fn dispatch(
         "git_diff" => {
             let a: GitDiffArgs = parse_args(&raw)?;
             ser(crate::git::git_diff(a.path, a.file, a.staged).await)
+        }
+        "git_diff_images" => {
+            let a: GitDiffArgs = parse_args(&raw)?;
+            ser(crate::git::git_diff_images(a.path, a.file, a.staged).await)
         }
         "git_stage" => {
             let a: GitFilesArgs = parse_args(&raw)?;

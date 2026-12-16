@@ -22,6 +22,7 @@ pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
 pub mod mcp;
+pub mod mcp_server;
 pub mod memory;
 pub mod metrics;
 pub mod mission;
@@ -41,9 +42,11 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
 pub mod terminal;
+pub mod translate;
 pub mod updater;
 pub mod usage_limits;
 pub mod usage_stats;
@@ -71,6 +74,7 @@ pub struct AppState {
     pub relay: relay::RelayState,
     pub dsh_host: std::sync::Arc<dsh_host::DshHostState>,
     pub opencode_server: std::sync::Arc<engine::opencode_server::OpencodeServerState>,
+    pub omp_daemon: std::sync::Arc<engine::omp_daemon::OmpDaemonState>,
     /// In-flight worktree creations (git_worktree_create) by creationId —
     /// the cancel command signals through this registry.
     pub worktree_creations: git_worktree::CreationRegistry,
@@ -124,7 +128,9 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
-    plugins::asset_protocol::register(preview_protocol::register(tauri::Builder::default()))
+    plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
+        tauri::Builder::default(),
+    )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -206,6 +212,9 @@ pub fn run() {
                 opencode_server: std::sync::Arc::new(
                     engine::opencode_server::OpencodeServerState::default(),
                 ),
+                omp_daemon: std::sync::Arc::new(
+                    engine::omp_daemon::OmpDaemonState::default(),
+                ),
                 worktree_creations: git_worktree::CreationRegistry::default(),
             };
             // Clone what the initial scan needs before state moves into manage.
@@ -217,6 +226,10 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            // 设置 → MCP 服务: managed before the window exists, which reads its
+            // status on the settings page; comes back on when left on.
+            app.manage(mcp_server::McpServerState::default());
+            mcp_server::spawn_autostart(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
             // ccgui-computer-use helper posts action targets here so the
             // blue pointer can follow the agent.
@@ -382,6 +395,7 @@ pub fn run() {
                     state.processes.kill_all();
                     state.dsh_host.kill_spawned();
                     state.opencode_server.kill_spawned();
+                    state.omp_daemon.kill_spawned();
                     plugin_caps::kill_all_tracked_children();
                     tauri::async_runtime::block_on(terminal::kill_all(&state.terminals));
                     computer_use::disarm_esc(&window.app_handle());
@@ -422,6 +436,7 @@ pub fn run() {
             // settings
             settings::get_app_settings,
             settings::update_app_settings,
+            settings::set_workspace_default_engine,
             settings::set_window_theme,
             // uploaded font files (设置 → 外观 字体行)
             fonts::read_font_file,
@@ -460,6 +475,7 @@ pub fn run() {
             plugins::assets::plugin_reveal_path,
             db::workspace_metadata,
             history::reader::record_accepted_internal_frame,
+            history::reader::record_accepted_internal_frames,
             // narrow host capabilities exposed through PluginContext
             plugin_host::plugin_window_state,
             plugin_host::plugin_window_set_normal_bounds,
@@ -487,10 +503,15 @@ pub fn run() {
             // engine
             engine::send_message,
             engine::interrupt_session,
+            engine::prewarm_omp_session,
+            engine::close_omp_session,
+            engine::run_activity,
+            engine::close_idle_codebuddy,
             engine::live_runs,
             engine::answer_question,
             engine::respond_plan_review,
             engine::list_plan_reviews,
+            engine::list_pending_plan_reviews,
             engine::list_engines,
             engine::models::list_engine_models,
             engine::pi_family_auth::pi_family_auth_list,
@@ -514,6 +535,10 @@ pub fn run() {
             mcp::mcp_inventory,
             mcp::mcp_set_enabled,
             mcp::mcp_set_launch_mode,
+            mcp::mcp_get_raw_entry,
+            mcp::mcp_create_entry,
+            mcp::mcp_update_entry,
+            mcp::mcp_delete_entry,
             mcp::probe::mcp_probe,
             mcp::probe::mcp_probe_plan,
             // skills hub (设置 → 能力扩展 → Skills)
@@ -525,6 +550,7 @@ pub fn run() {
             history::reader::archive_session,
             history::reader::restore_session,
             history::reader::load_session_page,
+            history::reader::load_session_image,
             history::reader::load_remote_session_page,
             history::edit::read_session_file,
             history::edit::write_session_file,
@@ -605,6 +631,7 @@ pub fn run() {
             git::git_file_colors,
             git::git_tree_status,
             git::git_diff,
+            git::git_diff_images,
             git::git_stage,
             git::git_unstage,
             git::git_discard,
@@ -650,6 +677,8 @@ pub fn run() {
             plugin_caps::plugin_agent_interrupt,
             mission::mission_agent_start,
             mission::mission_agent_interrupt,
+            translate::translate_text_start,
+            translate::translate_text_interrupt,
             // web access
             web::web_access_start,
             web::web_access_stop,
@@ -667,6 +696,12 @@ pub fn run() {
             // every other device out.
             web::rotate_web_pair_key,
             web::remote_control_active,
+            // MCP server: desktop only, never in web/dispatch.rs.
+            mcp_server::mcp_server_status,
+            mcp_server::mcp_server_set_enabled,
+            mcp_server::mcp_server_rotate_token,
+            mcp_server::mcp_server_reply,
+            mcp_server::mcp_server_set_plugin_tools,
             relay::web_relay_start,
             relay::web_relay_stop,
             relay::web_relay_unattended_set,

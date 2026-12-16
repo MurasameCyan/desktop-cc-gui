@@ -1,7 +1,7 @@
 "use client";
 
-import type { Ref } from "react";
-import { useCallback, useMemo, useState } from "react";
+import type { ReactNode, Ref } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ARCHIVED_SECTION_ID,
@@ -21,10 +21,15 @@ import {
   SidebarPrimaryNav,
 } from "@/components/application/ai-chat/sidebar-chrome";
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
+import {
+  SessionEngineFilterContext,
+  useSessionEngineFilter,
+} from "@/components/application/ai-chat/session-engine-filter";
+import { SessionEngineFilterMenu } from "@/components/application/ai-chat/session-engine-filter-menu";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
-export type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 
 /**
  * Board UI → "ai_chat" → Sidebar (node 4030:5910, 260×876), adapted to live
@@ -34,9 +39,10 @@ export type { AiChatRepo, AiChatRepoSection, AiChatThread, ThreadAction } from "
  * footer, context menus) lives in sidebar-chrome.tsx.
  */
 
-export function AiChatSidebar({
+export const AiChatSidebar = memo(function AiChatSidebar({
   repos = [],
   sections,
+  workspaceMonitor,
   archivedRepos = [],
   className,
   width = 260,
@@ -67,6 +73,8 @@ export function AiChatSidebar({
   repos?: AiChatRepo[];
   /** Grouped repo tree (工作区二级分类); omitted = flat `repos` list. */
   sections?: AiChatRepoSection[];
+  /** Content above the workspace groups in the scroll area. */
+  workspaceMonitor?: ReactNode;
   /** Archived workspaces for the bottom 已归档 section (labels only). */
   archivedRepos?: AiChatRepo[];
   className?: string;
@@ -115,11 +123,17 @@ export function AiChatSidebar({
   const { t } = useTranslation();
   const { searchOpen, openSearch, closeSearch } = useSearchPalette();
   const { collapsedGroups, toggleGroup } = useCollapsedGroups();
+  const topLevelRepos = useMemo(
+    () => (sections ? sections.flatMap((section) => section.repos) : repos),
+    [sections, repos],
+  );
   // Worktree 子行也进展开集/搜索面板的数据源：跟着父行扁平化。
-  const allRepos = useMemo(() => {
-    const topLevel = sections ? sections.flatMap((section) => section.repos) : repos;
-    return topLevel.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]);
-  }, [sections, repos]);
+  const allRepos = useMemo(
+    () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
+    [topLevelRepos],
+  );
+  // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
+  const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
@@ -180,29 +194,40 @@ export function AiChatSidebar({
             onOpenMission={onOpenMission}
           />
 
-          <WorkspaceSection
-            repos={repos}
-            sections={sections}
-            collapsedGroups={collapsedGroups}
-            isRepoExpanded={isRepoExpanded}
-            onToggleRepo={toggleRepoExpanded}
-            activeThreadId={activeThreadId}
-            onThreadSelect={onThreadSelect}
-            onThreadAction={onThreadAction}
-            onThreadContextMenu={openThreadMenu}
-            onAddWorkspace={onAddWorkspace}
-            onRemoveWorkspace={onRemoveWorkspace}
-            onNewSessionInWorkspace={onNewSessionInWorkspace}
-            onNewWorktree={onNewWorktree}
-            onReorderWorkspaces={onReorderWorkspaces}
-            onToggleGroup={toggleGroup}
-            onRepoContextMenu={openWorkspaceMenu}
-            onWorkspaceDragActiveChange={setWorkspaceDragging}
-            onDropWorkspaceToSection={handleDropWorkspaceToSection}
-            creatingGroup={creatingGroup}
-            onCreateGroup={onCreateGroup && handleCreateGroupCommit}
-            onCreateGroupCancel={() => setCreatingGroup(false)}
-          />
+          <SessionEngineFilterContext.Provider value={engineFilter}>
+            <WorkspaceSection
+              repos={repos}
+              sections={sections}
+              beforeTree={workspaceMonitor}
+              collapsedGroups={collapsedGroups}
+              isRepoExpanded={isRepoExpanded}
+              onToggleRepo={toggleRepoExpanded}
+              activeThreadId={activeThreadId}
+              onThreadSelect={onThreadSelect}
+              onThreadAction={onThreadAction}
+              onThreadContextMenu={openThreadMenu}
+              onAddWorkspace={onAddWorkspace}
+              onRemoveWorkspace={onRemoveWorkspace}
+              onNewSessionInWorkspace={onNewSessionInWorkspace}
+              onNewWorktree={onNewWorktree}
+              onReorderWorkspaces={onReorderWorkspaces}
+              onToggleGroup={toggleGroup}
+              onRepoContextMenu={openWorkspaceMenu}
+              onWorkspaceDragActiveChange={setWorkspaceDragging}
+              onDropWorkspaceToSection={handleDropWorkspaceToSection}
+              creatingGroup={creatingGroup}
+              onCreateGroup={onCreateGroup && handleCreateGroupCommit}
+              onCreateGroupCancel={() => setCreatingGroup(false)}
+              headerActions={
+                <SessionEngineFilterMenu
+                  repos={topLevelRepos}
+                  filter={engineFilter}
+                  onHiddenChange={setHidden}
+                  onGroupedChange={setGrouped}
+                />
+              }
+            />
+          </SessionEngineFilterContext.Provider>
           {(archivedRepos.length > 0 || workspaceDragging) && (
             <ArchivedSection
               repos={archivedRepos}
@@ -244,4 +269,4 @@ export function AiChatSidebar({
       />
     </aside>
   );
-}
+});

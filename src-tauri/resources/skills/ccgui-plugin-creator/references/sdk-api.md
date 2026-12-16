@@ -1,7 +1,7 @@
 <!-- 由 src/features/plugins/skill/creator-skill-docs.ts 从源码生成，请勿手改。 -->
 <!-- 重新生成：pnpm plugin-skill:docs（测试 creator-skill-docs.test.ts 会断言本文件与源码一致）。 -->
 
-# CC GUI 插件 SDK 参考（SDK 0.3.25）
+# CC GUI 插件 SDK 参考（SDK 0.3.28）
 
 本文件由脚本从 `packages/plugin-sdk`（公共契约）与宿主运行时（权限门禁）派生，属于 `ccgui-plugin-creator` skill。
 字段、方法、权限以本文件为准：**文中没有的 API 一律视为不存在**，不要凭记忆猜测方法名或权限名。
@@ -98,8 +98,8 @@ export default function activate(ctx: PluginContext): void | (() => void) {
 | `ctx.sessions.selectSession` | `host:session` | — |
 | `ctx.sessions.refresh` | `host:session` | 请求宿主立即刷新会话目录（侧栏/标签页），0.3.7 起。 插件绕过宿主直写会话数据（如 sqlite custom_title、转录 title 行）后 调用——否则变更要等用户手动同步或下次常规刷新才可见。 |
 | `ctx.sessions.setEffort` | `host:session` | 修改已有会话的 effort 档位，0.3.10 起。直写宿主会话状态并持久化 （等价于用户在会话内切换档位，refreshSessions 不会回滚）。未知会话 或空 effort 以 rejection 失败——不会创建幽灵会话条目。 |
-| `ctx.sessions.startRun` | `host:session` | 把一个 AI 轮次跑成**宿主聊天会话**（0.3.18 起，权限 `host:session`）： 会话立刻出现在侧栏（带运行中状态，不需要手动同步），打开就是实时 流式输出；停止既能在聊天里点，也能用 `interruptRun`。会话挂在 `workspacePath` 工作区下，模型/强度/渠道只覆盖这一轮，不动用户的 全局默认。 与 `ctx.agent.start` 的分工：那个是插件自有的后台轮次（事件只回 插件，不进聊天）；这个就是「像用户自己发了一条」。需要用户看得见、 随时能接管/停止的轮次用本方法。 spawn 成功后 resolve `{ runId, sessionId }`（引擎稍后才 announce sessionId 时为 null）；轮次终止经 `plugin-run://<pluginId>` 事件回执： `{ runId, sessionId, engine, workspacePath, kind: "done" \| "error", error }`。 被用户/插件中断的轮次同样以 `done` 收尾。 |
-| `ctx.sessions.interruptRun` | `host:session` | 停止 `startRun` 起的轮次（等价于聊天里的停止按钮）。 |
+| `ctx.sessions.startRun` | `host:session` | 把一个 AI 轮次跑成**宿主聊天会话**（0.3.18 起，权限 `host:session`）： 会话立刻出现在侧栏（带运行中状态，不需要手动同步），打开就是实时 流式输出；停止既能在聊天里点，也能用 `interruptRun`。会话挂在 `workspacePath` 工作区下；新建轮次可覆盖模型/强度/渠道，不动用户的 全局默认，续接轮次沿用已有会话的选择。 续接忽略 model / effort / providerId 覆盖，并切回该会话；只应由用户 主动操作触发，不用于定时或后台任务。 与 `ctx.agent.start` 的分工：那个是插件自有的后台轮次（事件只回 插件，不进聊天）；这个就是「像用户自己发了一条」。需要用户看得见、 随时能接管/停止的轮次用本方法。 spawn 成功后 resolve `{ runId, sessionId }`（引擎稍后才 announce sessionId 时为 null）；轮次终止经 `plugin-run://<pluginId>` 事件回执： `{ runId, sessionId, engine, workspacePath, kind: "done" \| "error", error }`。 被用户/插件中断的轮次同样以 `done` 收尾。 |
+| `ctx.sessions.interruptRun` | `host:session` | 停止本插件通过 `startRun` 启动的在跑轮次（等价于聊天里的停止按钮）。 省略 sessionId 或传 null 时，停止本插件在该引擎与工作区下的全部在跑轮次； 提供 ID 时去除首尾空白并停止匹配的会话，拒绝空白 ID。 尚未获得原生会话 ID 时按轮次 ID 停止。无匹配轮次时拒绝。 |
 | `ctx.sessions.registerSource` | `host:session` | — |
 | `ctx.window.getState` | `host:window` | — |
 | `ctx.window.setNormalBounds` | `host:window` | — |
@@ -110,6 +110,7 @@ export default function activate(ctx: PluginContext): void | (() => void) {
 | `ctx.agent.catalog` | `agent` | — |
 | `ctx.agent.start` | `agent` | 启动一个 agent 轮次；返回的 runId 用于事件过滤与 interrupt。 |
 | `ctx.agent.interrupt` | `agent` | 中断本插件启动的 run（run id 属主前缀由宿主强制）。 |
+| `ctx.mcp.registerTool` | `mcp:tool` | — |
 
 ## PluginContext 完整签名
 
@@ -359,6 +360,7 @@ worktrees: {
 
 ```ts
 sessions: {
+  supportsResume: boolean;
   /** 权限：host:session */
   selectSession(engine: string, sessionId: string, workspacePath: string): Promise<void>;
   /** 权限：host:session */
@@ -366,7 +368,7 @@ sessions: {
   /** 权限：host:session */
   setEffort(engine: string, sessionId: string, workspacePath: string, effort: string): Promise<void>;
   /** 权限：host:session */
-  startRun(def: { engine: string; prompt: string; workspacePath: string; model?: string | null; effort?: string | null; providerId?: string | null }): Promise<{ runId: string; sessionId: string | null }>;
+  startRun(def: { sessionId?: string | null; engine: string; prompt: string; workspacePath: string; model?: string | null; effort?: string | null; providerId?: string | null }): Promise<{ runId: string; sessionId: string | null }>;
   /** 权限：host:session */
   interruptRun(def: { engine: string; workspacePath: string; sessionId?: string | null }): Promise<void>;
   /** 权限：host:session */
@@ -446,6 +448,17 @@ agent: {
 }
 ```
 
+### ctx.mcp
+
+向本机「设置 → MCP 服务」开放工具（权限 `mcp:tool`，0.3.28 起）： 用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）能列出并调用 它们，对外名为 `<pluginId>__<key>`。工具在桌面窗口里执行；同一 key 重新注册即覆盖，插件卸载时自动撤下。
+
+```ts
+mcp: {
+  /** 权限：mcp:tool */
+  registerTool(def: PluginMcpToolDef): Disposer;
+}
+```
+
 ### ctx.bridge
 
 通用能力出口（0.3.0 起；旧的 `cmd:<command>` 逐命令授权机制已删除）。 仅下列命令，`pluginId` 由宿主自动注入（插件无需也不能传）： - `plugin_http_request` `{ method, url, headers?, body? }` → `{ status, body }`：url 限 http/https，host(+端口) 须命中 manifest 的 `network:<host>` / `network:<host>:<port>` / `network:<host>:<a>-<b>` 授权 （形状与放行规则见 spec/permissions.json）。 - `plugin_exec_run` `{ bin, args, env?, timeoutMs? }` → `{ code, stdout, stderr }`：bin 须命中 `exec:<bin>` 授权（裸名，无路径）。 子进程 PATH 由宿主注入为"插件 env 的 PATH（如有，保持优先）+ 宿主 CLI 搜索目录（进程 PATH + 常见安装位置）"，保证 `#!/usr/bin/env node` 类 shim 能找到解释器；插件无法借 env 完全锁死 PATH。 - `plugin_exec_spawn` `{ bin, args, env?, lifecycle? }` → void： 同授权；成功时 resolve 为 void（Rust 返回 ()），失败 reject。 PATH 注入语义同 `plugin_exec_run`。 lifecycle 缺省 "detached"（用户级服务，活过插件）；"plugin" = 附属进程，宿主跟踪，插件禁用/卸载时自动 kill。 - `plugin_exec_kill` `{}` → `{ killed: number }`：kill 本插件全部 lifecycle="plugin" 子进程（配置变更改名重启用；需任意 exec: 授权）。 - `plugin_agent_start` / `plugin_agent_interrupt`（0.3.13 起）： 与 `ctx.agent` 同一能力（需 `agent` 授权）——引擎管线由宿主接管， run id 属主前缀在 Rust 侧强制。 授权未命中的调用在 JS 侧即 reject（不打 IPC）；Rust 侧对授权与插件 启用态另有强制（纵深防御）。
@@ -499,6 +512,7 @@ ctx.react: typeof React; // Shared host React instance: external bundles can't r
 | `ui:center-tab` | `ctx.ui.registerCenterTab`、`ctx.ui.openCenterTab` |
 | `ui:conversation-mode` | `ctx.ui.registerConversationMode` |
 | `ui:worktree-badge` | `ctx.ui.registerWorktreeBadges` |
+| `mcp:tool` | `ctx.mcp.registerTool` |
 | `agent` | `ctx.agent.catalog`、`ctx.agent.start`、`ctx.agent.interrupt` |
 | `theme` | `ctx.theme.injectCss`、`ctx.theme.setTokens` |
 | `i18n` | `ctx.i18n.addBundle` |

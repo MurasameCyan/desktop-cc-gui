@@ -37,6 +37,8 @@ pub struct AppSettings {
     /// folder name; workspaces missing here display their directory name.
     #[serde(default)]
     pub workspace_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub workspace_default_engines: HashMap<String, String>,
     /// Ids of workspaces hidden from the sidebar into the collapsible
     /// 已归档 section; the record and its sessions stay intact.
     #[serde(default)]
@@ -178,9 +180,17 @@ pub struct AppSettings {
     /// until the user folds it (设置 → 通用 → 行为 → 思考过程).
     #[serde(default)]
     pub thinking_auto_collapse: Option<bool>,
+    /// Always show per-reply metadata (time · duration · usage · model · effort)
+    /// under completed assistant replies (设置 → 通用 → 行为 → 始终显示回复明细):
+    /// None/Some(false) = hover to reveal (default), Some(true) = always visible.
+    #[serde(default)]
+    pub always_show_reply_details: Option<bool>,
     /// Notifications master switch (设置 → 通用 → 行为 → 系统通知): None/Some(true) = enabled (default).
     #[serde(default)]
     pub notifications_enabled: Option<bool>,
+    /// Play the Windows system notification sound. Defaults to off.
+    #[serde(default)]
+    pub notification_sound_enabled: Option<bool>,
     /// Notify on conversation turn complete: None/Some(true) = enabled (default).
     #[serde(default)]
     pub notify_on_completion: Option<bool>,
@@ -400,6 +410,7 @@ impl Default for AppSettings {
             titlebar: default_titlebar(),
             workspace_groups: Vec::new(),
             workspace_aliases: HashMap::new(),
+            workspace_default_engines: HashMap::new(),
             archived_workspaces: Vec::new(),
             enabled_builtin_agent_ids: Vec::new(),
             web_auth_enabled: false,
@@ -443,7 +454,9 @@ impl Default for AppSettings {
             decrease_ui_scale_shortcut: default_decrease_ui_scale_shortcut(),
             reset_ui_scale_shortcut: default_reset_ui_scale_shortcut(),
             thinking_auto_collapse: None,
+            always_show_reply_details: None,
             notifications_enabled: None,
+            notification_sound_enabled: None,
             notify_on_completion: None,
             notify_on_question: None,
             notify_on_interrupted: None,
@@ -604,6 +617,10 @@ pub fn read_settings() -> Result<AppSettings, String> {
 /// `<stem>.tmp` sibling nor a concurrent writer is clobbered.
 pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
     let target = write_target(path)?;
+    atomic_replace(&target, content)
+}
+
+pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -613,8 +630,8 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, &target, content).and_then(|()| {
-        std::fs::rename(&tmp, &target).map_err(|e| format!("rename {}: {e}", target.display()))
+    let result = write_staged(&tmp, target, content).and_then(|()| {
+        std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -884,6 +901,28 @@ pub fn update_app_settings<R: tauri::Runtime>(
     update_app_settings_merged(app, settings, None)
 }
 
+#[tauri::command]
+pub fn set_workspace_default_engine<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    workspace_id: String,
+    engine: String,
+) -> Result<HashMap<String, String>, String> {
+    let engines = {
+        let _guard = settings_write_lock();
+        let mut settings = read_settings()?;
+        if engine.is_empty() {
+            settings.workspace_default_engines.remove(&workspace_id);
+        } else {
+            settings.workspace_default_engines.insert(workspace_id, engine);
+        }
+        let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+        atomic_write(&crate::paths::settings_path(), &content)?;
+        settings.workspace_default_engines
+    };
+    let _ = app.emit("settings://changed", ());
+    Ok(engines)
+}
+
 /// Full-object settings write. Reading the stored copy, merging fields the
 /// incoming object must not reset, and persisting all happen under the one
 /// settings write lock: read-then-lock let a concurrent dedicated write
@@ -906,6 +945,7 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
         let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
         if let Some(current) = current.as_ref() {
             keep_unset_dedicated_fields(&mut settings, current);
+            settings.workspace_default_engines = current.workspace_default_engines.clone();
         }
         let result = match persist_settings_committed(&mut settings) {
             Ok(Some(warning)) => Err(warning),
@@ -1141,6 +1181,20 @@ mod tests {
     fn mode_of(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn workspace_default_engines_round_trip_and_default_empty() {
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(object.remove("workspaceDefaultEngines").is_some());
+        let mut settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(settings.workspace_default_engines.is_empty());
+        settings.workspace_default_engines.insert("a".into(), "codex".into());
+        settings.workspace_default_engines.insert("b".into(), "claude".into());
+        let decoded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(decoded.workspace_default_engines, settings.workspace_default_engines);
     }
 
     /// Rewriting another CLI's credential file (auth.json, ~/.claude.json)
@@ -1499,6 +1553,27 @@ mod tests {
         let narrow: AppSettings = serde_json::from_str(r#"{"chatWideLayout":false}"#).unwrap();
         assert_eq!(narrow.chat_wide_layout, Some(false));
     }
+
+    /// 始终显示回复明细（设置 → 通用 → 行为）：缺字段 / false 都是悬停显示，
+    /// true 才常驻显示；camelCase 键名要能往返。
+    #[test]
+    fn always_show_reply_details_defaults_to_hover_and_round_trips() {
+        assert_eq!(AppSettings::default().always_show_reply_details, None);
+        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            parsed.always_show_reply_details, None,
+            "旧设置文件没有 alwaysShowReplyDetails → 保持悬停显形，不能崩"
+        );
+        let always: AppSettings =
+            serde_json::from_str(r#"{"alwaysShowReplyDetails":true}"#).unwrap();
+        assert_eq!(always.always_show_reply_details, Some(true));
+        assert!(serde_json::to_string(&always)
+            .unwrap()
+            .contains("\"alwaysShowReplyDetails\":true"));
+        let hover: AppSettings =
+            serde_json::from_str(r#"{"alwaysShowReplyDetails":false}"#).unwrap();
+        assert_eq!(hover.always_show_reply_details, Some(false));
+    }
     /// 文件树隐藏 Git 忽略项（设置 → 通用 → 行为）：缺字段 / false 都是照常列出
     /// （浅色显示），true 才隐藏；camelCase 键名要能往返。
     #[test]
@@ -1636,17 +1711,45 @@ mod tests {
             "with the switch off there is nothing to pair with"
         );
     }
+
+    #[test]
+    fn system_theme_never_pins_the_native_window() {
+        // "system" must reach tao as None so the window keeps following the OS;
+        // pinning either scheme is what froze 跟随系统 to dark on Windows
+        // (issue #1553). Each explicit mode pins exactly itself.
+        assert_eq!(preferred_window_theme("system"), None);
+        assert_eq!(preferred_window_theme("dark"), Some(tauri::Theme::Dark));
+        assert_eq!(preferred_window_theme("light"), Some(tauri::Theme::Light));
+        // Unknown values follow the OS instead of freezing a scheme.
+        assert_eq!(preferred_window_theme(""), None);
+    }
 }
+
+/// Native window theme request for a settings value: `None` means "follow the
+/// OS" — tao then keeps listening to system theme changes. An explicit
+/// Dark/Light pin makes tao ignore later flips (tao 0.37 `update_theme`
+/// returns early while `preferred_theme` is `Some`), which also freezes
+/// WebView2's `prefers-color-scheme` media query.
+///
+/// Unrecognized values follow the OS instead of pinning anything.
+pub(crate) fn preferred_window_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
 #[tauri::command]
-pub fn set_window_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
+pub fn set_window_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
     // Only Windows consumes these; reference unconditionally so macOS/Linux
     // builds don't warn.
-    let _ = (&app, dark);
+    let _ = (&app, &theme);
     #[cfg(target_os = "windows")]
     {
-        use tauri::{Manager, Theme};
+        use tauri::Manager;
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+            let _ = window.set_theme(preferred_window_theme(&theme));
         }
     }
     Ok(())

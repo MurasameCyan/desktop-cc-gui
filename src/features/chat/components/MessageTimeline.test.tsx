@@ -1,3 +1,4 @@
+import { useFilesStore } from "@/features/files/store";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,11 +8,14 @@ import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, type SessionState } from "../store/stream";
+import { EMPTY_SESSION, runRouting, untrackRun, type SessionState } from "../store/stream";
+import { handleEngineEvents, settledRuns } from "../store/engine-events";
 import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
+import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 
 const searchHarness = vi.hoisted(() => ({
+  itemKey: undefined as undefined | ((index: number) => string | number),
   handlers: new Map<string, () => void>(),
   scrollToIndex: vi.fn(),
   scrollMatchIntoView: vi.fn(),
@@ -35,12 +39,15 @@ vi.mock("@/features/shortcuts/runtime", () => ({
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: (options: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
-    getTotalSize: () => options.count * 72,
-    measureElement: () => {},
-    scrollToIndex: searchHarness.scrollToIndex,
-  }),
+  useVirtualizer: (options: { count: number; getItemKey: (index: number) => string | number }) => {
+    searchHarness.itemKey = options.getItemKey;
+    return {
+      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+      getTotalSize: () => options.count * 72,
+      measureElement: () => {},
+      scrollToIndex: searchHarness.scrollToIndex,
+    };
+  },
 }));
 
 // React's act() environment flag — same setup as Markdown.test.tsx.
@@ -101,6 +108,26 @@ describe("timeline search within bounded process history", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("reuses virtual measurements while search and rendering see the current reply", async () => {
+    const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
+    async function render(text: string, live: boolean) {
+      const messages = [prompt, { seq: 2, role: "assistant", text, ts: null, live }];
+      await act(async () => {
+        root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={live} onLoadEarlier={() => {}} workspacePath="/ws" />);
+      });
+    }
+    await render("开头", true);
+    const itemKey = searchHarness.itemKey!;
+    expect(itemKey(1)).toBe(2);
+    await search("新内容");
+    await render("开头新内容🙂", true);
+    expect(container.textContent).toContain("1/1");
+    expect(searchHarness.itemKey).toBe(itemKey);
+    await render("开头新内容🙂新内容", false);
+    expect(container.textContent).toContain("1/2");
+    expect(container.querySelector(".prose-chat")?.textContent).toContain("开头新内容🙂新内容");
+  });
 
   it("opens a manually collapsed group and navigates matches across its pages", async () => {
     await renderTimeline();
@@ -281,6 +308,23 @@ describe("user bubble copy affordance", () => {
     return { seq: 1, role: "user", text, ts: null };
   }
 
+  it("opens a quoted file range from a historical user message", async () => {
+    const openFile = vi.spyOn(useFilesStore.getState(), "openFile").mockResolvedValue(undefined);
+    try {
+      await act(async () => {
+        root.render(<MessageRow message={userMessage("./src/有 空格.ts#L2-L4\n> selected code")} workspacePath="/ws" turnFinal />);
+      });
+      const link = Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent === "./src/有 空格.ts#L2-L4");
+      expect(link).toBeDefined();
+      await act(async () => link!.click());
+      expect(openFile).toHaveBeenCalledWith("/ws/src/有 空格.ts", { from: 2, to: 4 });
+      expect(container.textContent).toContain("> selected code");
+    } finally {
+      openFile.mockRestore();
+    }
+  });
+
   it("renders the copy button as a footer after the bubble, not at its left edge", async () => {
     await act(async () => {
       root.render(
@@ -363,7 +407,7 @@ describe("user bubble copy affordance", () => {
 });
 
 /** design §4.3.1：**助手回复**的操作区里复制常驻、分叉悬停 / 获焦才显形，
- *  元信息也走 hover；分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
+ *  元信息默认走 hover（可在设置中切为常驻）；分支图标用 GitFork 而不是 GitBranch（状态栏 git 切换器
  *  已占用后者）。用户气泡不常驻、也没有分叉入口（见 user bubble copy affordance）。 */
 describe("assistant message actions", () => {
   let container: HTMLDivElement;
@@ -378,9 +422,72 @@ describe("assistant message actions", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    useChatStore.setState({ alwaysShowReplyDetails: false });
   });
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
+
+  it.each([false, true])("keeps observed tool pauses separate from history (history=%s)", async (history) => {
+    const key = "codex/observer";
+    const event = { engine: "codex", sessionId: "observer", runId: "remote-turn" };
+    const previous = useChatStore.getState();
+    const messages = history ? [
+      { seq: 1, role: "user", text: "问题", ts: null },
+      { ...reply, model: "old-model" },
+    ] : [];
+    const deps = {
+      set: useChatStore.setState, get: useChatStore.getState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    };
+    const render = async (streaming = true) => {
+      const session = deps.get().bySession[key];
+      expect(session.streaming).toBe(streaming);
+      await act(async () => root.render(
+        <MessageTimeline session={session} streaming={streaming} onLoadEarlier={() => {}} workspacePath="/ws" />,
+      ));
+      return [...container.querySelectorAll(".group.flex.flex-col.text-left")];
+    };
+    try {
+      useChatStore.setState({
+        bySession: { [key]: { ...EMPTY_SESSION, messages, activeModel: "new-model" } },
+        alwaysShowReplyDetails: true,
+      });
+      handleEngineEvents([{ ...event, seq: 1, kind: "message", data: { role: "tool", text: "Read" } }], deps);
+      if (history) expect((await render())[0].textContent).toContain("old-model");
+      handleEngineEvents([
+        { ...event, seq: 2, kind: "delta", data: "查看日志🙂" },
+        { ...event, seq: 3, kind: "message", data: { role: "tool", text: "Read" } },
+      ], deps);
+      const rows = await render();
+      expect(rows).toHaveLength(history ? 2 : 1);
+      if (history) expect(rows[0].textContent).toContain("old-model");
+      const current = rows.at(-1)!;
+      expect(current.textContent).toContain("查看日志🙂");
+      expect(current.textContent).not.toContain("new-model");
+      expect(current.querySelector(".message-copy-btn")).toHaveProperty("disabled", true);
+      expect(current.querySelector(".message-fork-btn")).toBeNull();
+      handleEngineEvents([
+        { ...event, seq: 4, kind: "message", data: { role: "assistant", text: "查完了" } },
+        { ...event, seq: 5, kind: "done", data: { usage: null } },
+      ], deps);
+      const completed = await render(false);
+      expect(completed.at(-2)?.textContent).not.toContain("new-model");
+      expect(completed.at(-1)?.textContent).toContain("new-model");
+      if (history) expect(completed[0].textContent).toContain("old-model");
+      handleEngineEvents([
+        { ...event, seq: 6, kind: "turn_resumed", data: null },
+        { ...event, seq: 7, kind: "message", data: { role: "assistant", text: "再检查" } },
+      ], deps);
+      const resumed = await render();
+      expect(resumed.at(-2)?.textContent).toContain("new-model");
+      expect(resumed.at(-1)?.textContent).not.toContain("new-model");
+    } finally {
+      settledRuns.delete(event.runId);
+      runRouting.delete(event.runId);
+      untrackRun(event.runId);
+      act(() => useChatStore.setState(previous));
+    }
+  });
 
   it("keeps copy visible and offers a fork entry that is not GitBranch", async () => {
     await act(async () => {
@@ -483,6 +590,144 @@ describe("assistant message actions", () => {
     expect(container.querySelector(".message-copy-btn")).not.toBeNull();
     expect(container.textContent ?? "").not.toContain("·");
   });
+
+  it("reveals the meta readout on hover by default and keeps it visible when alwaysShowMeta is on", async () => {
+    const settled: Message = {
+      ...reply,
+      ts: "2026-10-21T12:00:00.000Z",
+      model: "gemini-4-neon",
+      effort: "high",
+    };
+    const findMeta = () =>
+      Array.from(container.querySelectorAll("span")).find((s) =>
+        (s.textContent ?? "").includes("gemini-4-neon"),
+      );
+
+    await act(async () => {
+      root.render(
+        <MessageRow message={settled} workspacePath="/ws" turnFinal forkAnchor={null} />,
+      );
+    });
+    const hoverMeta = findMeta();
+    expect(hoverMeta).toBeDefined();
+    expect(hoverMeta!.className).toContain("opacity-0");
+    expect(hoverMeta!.className).toContain("group-hover:opacity-100");
+
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={settled}
+          workspacePath="/ws"
+          turnFinal
+          alwaysShowMeta
+          forkAnchor={null}
+        />,
+      );
+    });
+    const pinnedMeta = findMeta();
+    expect(pinnedMeta).toBeDefined();
+    expect(pinnedMeta!.className).not.toContain("opacity-0");
+  });
+
+  it("keeps a completed turn's meta visible while a follow-up turn streams", async () => {
+    useChatStore.setState({ alwaysShowReplyDetails: true });
+    const renderTimeline = async (messages: Message[], streaming: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    // 在对应助手消息的 `.group` 行内查找 MessageMeta，避免命中尾部 AgentThinking
+    // 状态行里的实时模型标签。
+    const findRowMeta = (replyText: string, model: string) => {
+      const row = Array.from(container.querySelectorAll<HTMLElement>(".group")).find((el) =>
+        (el.textContent ?? "").includes(replyText),
+      );
+      expect(row).toBeDefined();
+      return Array.from(row!.querySelectorAll("span")).find((s) =>
+        (s.textContent ?? "").includes(model),
+      );
+    };
+
+    const turn1: Message[] = [
+      { seq: 1, role: "user", text: "第一句", ts: null },
+      {
+        seq: 2,
+        role: "assistant",
+        text: "第一条回复",
+        ts: "2026-10-21T12:00:00.000Z",
+        model: "model-turn-1",
+      },
+    ];
+
+    // 第二句开始流式生成：第一条已完成回复的明细必须留着，正在生成的第二条先不显示。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "正在写第二条…",
+          ts: "2026-10-21T12:01:00.000Z",
+          model: "model-turn-2",
+          live: true,
+        },
+      ],
+      true,
+    );
+    const firstDuringStream = findRowMeta("第一条回复", "model-turn-1");
+    expect(firstDuringStream).toBeDefined();
+    expect(firstDuringStream!.className).not.toContain("opacity-0");
+    expect(findRowMeta("正在写第二条…", "model-turn-2")).toBeUndefined();
+
+    // 第二条刚输出一段、本轮仍在继续（live=false 但 streaming=true）时同样只留第一条。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "先看下日志",
+          ts: "2026-10-21T12:01:00.000Z",
+          model: "model-turn-2",
+        },
+      ],
+      true,
+    );
+    expect(findRowMeta("第一条回复", "model-turn-1")).toBeDefined();
+    expect(findRowMeta("先看下日志", "model-turn-2")).toBeUndefined();
+
+    // 第二条写完：两条回复的明细都常驻显示。
+    await renderTimeline(
+      [
+        ...turn1,
+        { seq: 3, role: "user", text: "第二句", ts: null },
+        {
+          seq: 4,
+          role: "assistant",
+          text: "第二条完成",
+          ts: "2026-10-21T12:01:30.000Z",
+          model: "model-turn-2",
+        },
+      ],
+      false,
+    );
+    expect(findRowMeta("第一条回复", "model-turn-1")!.className).not.toContain("opacity-0");
+    expect(findRowMeta("第二条完成", "model-turn-2")!.className).not.toContain("opacity-0");
+
+    // 切回默认关闭：已挂载的时间线即时切回 hover 显形。
+    await act(async () => useChatStore.setState({ alwaysShowReplyDetails: false }));
+    expect(findRowMeta("第一条回复", "model-turn-1")!.className).toContain("opacity-0");
+    expect(findRowMeta("第二条完成", "model-turn-2")!.className).toContain("opacity-0");
+  });
 });
 
 /** 分叉入口走**真实的 buildRows 路径**（不是手传 turnFinal）：可见性只看
@@ -559,6 +804,61 @@ describe("fork entry through the real row build", () => {
     return buttons[0];
   }
 
+  it("keeps one fork entry per request across a compaction and the hidden nudge", async () => {
+    // 真机反馈：Claude 重载后，压缩前那个回答的分叉入口消失了。
+    // 转写录：① 提问 → ② 回答 → ③ 压缩摘要 → ④ 宿主补发的续接提示（不渲染）→ ⑤ 续答。
+    // ④ 被 buildRows 过滤掉了，但它是新一次请求；`resolveForkAnchors` 又是按
+    // 原始用户行分段的，所以两个回答必须各留一颗入口（分别对应 ① 和 ④）。
+    const forkSession = spyOnFork();
+    const nudge = i18n.t("chat.autoCompactResume");
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      {
+        seq: 3,
+        role: COMPACT_SUMMARY_ROLE,
+        text: "This session is being continued from a previous conversation that ran out of context.",
+        ts: null,
+      },
+      { seq: 4, role: "user", text: nudge, ts: null },
+      { seq: 5, role: "assistant", text: "接着做第二件事。", ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    // 压缩前那颗回到 ①，续答那颗回到隐藏的 ④——而不是只剩 ④ 一个锚点。
+    expect(forkSession).toHaveBeenNthCalledWith(1, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex("先看第一件事"),
+      seqHint: 1,
+      tailOccurrence: 0,
+    });
+    expect(forkSession).toHaveBeenNthCalledWith(2, "claude", "s-1", "/ws", {
+      userTextSha256: sha256Hex(nudge),
+      seqHint: 4,
+      tailOccurrence: 0,
+    });
+  });
+
+  it("keeps the pre-compaction entry when the nudge never got a reply", async () => {
+    // 只有 ④、没有 ⑤：压缩前那个回答仍是它那一轮的收尾，入口不能被吞。
+    const transcript: Message[] = [
+      { seq: 1, role: "user", text: "先看第一件事", ts: null },
+      { seq: 2, role: "assistant", text: "第一件事做完了。", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "", ts: null },
+      { seq: 4, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+    ];
+    await renderTimeline(false, transcript);
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest<HTMLElement>(".group")?.textContent ?? "").toContain(
+      "第一件事做完了。",
+    );
+  });
+
   it("offers the fork entry on the assistant reply and forks at that turn", async () => {
     const forkSession = spyOnFork();
     await renderTimeline();
@@ -569,7 +869,7 @@ describe("fork entry through the real row build", () => {
 
     await act(async () => fork.click());
     // 点用户提问这一轮 = 从「这一轮结束」分叉，锚点就是这条用户消息的原文
-    // （resolveForkAnchor 的契约：用户行包含它自己）。
+    // （resolveForkAnchors 的契约：用户行包含它自己）。
     expect(forkSession).toHaveBeenCalledTimes(1);
     expect(forkSession).toHaveBeenCalledWith("claude", "s-1", "/ws", {
       userTextSha256: sha256Hex("你好，你是谁"),
@@ -577,6 +877,22 @@ describe("fork entry through the real row build", () => {
       // 从尾部数的同文本序号：这条之后没有同样的文本 ⇒ 0。
       tailOccurrence: 0,
     });
+  });
+
+  it("forks the correct repeated prompt after streaming and settling a replacement row", async () => {
+    const forkSession = spyOnFork();
+    const prefix = [...conversation, { ...conversation[0], seq: 3 }];
+    const tail = { ...conversation[1], seq: 4, live: true };
+    await renderTimeline(true, [...prefix, tail]);
+    await renderTimeline(true, [...prefix, { ...tail, text: "继续作答" }]);
+    await renderTimeline(false, [...prefix, { ...tail, text: "继续作答🙂", live: false }]);
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) await act(async () => button.click());
+    expect(forkSession.mock.calls.map(call => call[3])).toEqual([
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1 },
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0 },
+    ]);
   });
 
   it("offers exactly one fork entry per turn, on its final assistant segment", async () => {
@@ -934,7 +1250,7 @@ describe("host compaction rows", () => {
 
     expect(curtains().length).toBe(1);
     const line = curtains()[0];
-    expect(line.textContent).toBe(hintText());
+    expect(line.textContent).toBe("< 已请求压缩上下文 >");
     expect(line.querySelector("span")?.className).toContain("text-text-tertiary");
     expect(line.className).toContain("justify-end");
   });
@@ -960,6 +1276,112 @@ describe("host compaction rows", () => {
     await renderCompacting(messages, null, true);
     expect(curtains().length).toBe(0);
     expect(container.textContent).toContain(i18n.t("chat.thinking"));
+  });
+
+  // A reloaded session re-parses the engine transcript, where Claude Code's
+  // compaction summary is a `user` turn the CLI labels with its own role
+  // (issue #1603). It is host bookkeeping: one grey line, never a bubble.
+  const SUMMARY_TEXT =
+    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
+
+  it("renders a reloaded compaction summary as one grey line, not a user bubble", async () => {
+    await renderCompacting(
+      [
+        { seq: 1, role: "__compact_summary__", text: SUMMARY_TEXT, ts: null },
+        { seq: 2, role: "assistant", text: "继续之前的任务。", ts: null },
+      ],
+      null,
+      false,
+    );
+
+    expect(curtains().length).toBe(1);
+    expect(curtains()[0].textContent).toBe(`< ${i18n.t("chat.compactedContext")} >`);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+  });
+
+  it("folds a compaction command and its own summary into one finished line", async () => {
+    // The pre-#1623 shape: `/compact` went out as an ordinary message, so the
+    // transcript keeps the command row *and* the summary of that same
+    // compaction. The user row stays in the store — fork cuts count it — but
+    // the timeline draws one line, and it is past tense: the compaction is over.
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "继续", ts: null },
+      { seq: 2, role: "user", text: "/compact", ts: null },
+      { seq: 3, role: "__compact_summary__", compactCommandSeq: 2, text: SUMMARY_TEXT, ts: null },
+      { seq: 4, role: "assistant", text: "接着做。", ts: null },
+    ];
+    await renderCompacting(messages, null, false);
+
+    expect(curtains().length).toBe(1);
+    expect(curtains()[0].textContent).toBe(`< ${i18n.t("chat.compactedContext")} >`);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+    expect(container.textContent).not.toContain(i18n.t("chat.compactingContext"));
+    expect(container.textContent).toContain("接着做。");
+    expect(messages).toHaveLength(4);
+  });
+
+  it("distinguishes a live command, an unconfirmed request and its own completion", async () => {
+    const old: Message = { seq: 1, role: "user", text: "/compact", ts: null };
+    const current: Message = { ...old, seq: 2 };
+    const messages = [old, current];
+    const labels = () => Array.from(curtains(), line => line.textContent);
+    const requested = "< 已请求压缩上下文 >";
+    const finished = "< 已压缩上下文 >";
+    await renderCompacting(messages, { automatic: false, startedAt: 1 }, true);
+    expect(labels()).toEqual([requested, hintText()]);
+    await renderCompacting(messages, null, false);
+    expect(labels()).toEqual([requested, requested]);
+    const marker: Message = { seq: 3, role: COMPACT_SUMMARY_ROLE, text: SUMMARY_TEXT, ts: null };
+    await renderCompacting([...messages, marker], null, false);
+    expect(labels()).toEqual([requested, requested, finished]);
+    await renderCompacting([...messages, { ...marker, compactCommandSeq: 2 }], null, false);
+    expect(labels()).toEqual([requested, finished]);
+    await renderCompacting(messages, null, false);
+    expect(labels()).toEqual([requested, requested]);
+  });
+
+  it("keeps the later completion separate across a hidden resume request", async () => {
+    const messages: Message[] = [
+      { seq: 1, role: "user", text: "/compact", ts: null },
+      { seq: 2, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: SUMMARY_TEXT, ts: null },
+    ];
+    await renderCompacting(messages, null, false);
+    expect(Array.from(curtains(), line => line.textContent)).toEqual([
+      "< 已请求压缩上下文 >", "< 已压缩上下文 >",
+    ]);
+    expect(container.textContent).not.toContain(SUMMARY_TEXT);
+    expect(container.textContent).not.toContain(i18n.t("chat.autoCompactResume"));
+  });
+
+  // The role is the identity: a user message that merely quotes the header is
+  // still user text, and older CLIs without the marker stay untreated. No
+  // string sniffing, so a paste can never be swallowed.
+  it("keeps a user message that quotes the summary header as a bubble", async () => {
+    await renderCompacting(
+      [{ seq: 1, role: "user", text: SUMMARY_TEXT, ts: null }],
+      null,
+      false,
+    );
+
+    expect(curtains().length).toBe(0);
+    expect(container.textContent).toContain(SUMMARY_TEXT);
+  });
+
+  it("keeps the run-activity trigger mounted when an engine compaction starts", async () => {
+    const messages: Message[] = [{ seq: 1, role: "user", text: "继续", ts: null }];
+    const trigger = () =>
+      container.querySelector(`[role="button"][aria-label="${i18n.t("chat.runActivity.open")}"]`);
+    await renderCompacting(messages, null, true);
+    const before = trigger();
+    expect(before?.textContent).toContain(i18n.t("chat.thinking"));
+
+    // Same node, so an open "current progress" panel stays open and can show
+    // the compaction phase instead of closing under the user.
+    await renderCompacting(messages, { automatic: true, startedAt: 1 }, true);
+    expect(trigger()).toBe(before);
+    expect(before?.contains(curtains()[0])).toBe(true);
+    expect(before?.className).toContain("ml-auto");
   });
 });
 
@@ -1035,6 +1457,56 @@ describe("process run fold timing", () => {
     useChatStore.setState({ thinkingAutoCollapse: true });
   });
 
+  it.each(["compaction", "hidden resume"])("keeps a folded run folded on remount across a %s", async (boundary) => {
+    // A marker stays in the same request. A hidden resume starts a new one,
+    // but tools on either side of it still share a single process panel.
+    const first: Message[] = [
+      { seq: 1, role: "user", text: "看一下日志", ts: null },
+      { seq: 2, role: "tool", text: "read · app.log", ts: null },
+      ...(boundary === "compaction"
+        ? [{ seq: 3, role: COMPACT_SUMMARY_ROLE, text: "## 目标", ts: null }]
+        : [
+            { seq: 3, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+            { seq: 4, role: "tool", text: "read · details.log", ts: null },
+          ]),
+      { seq: 5, role: "assistant", text: "日志里是空指针。", ts: null },
+    ];
+    const renderSession = async (messages: Message[], streaming: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages, streaming }}
+            streaming={streaming}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />,
+        );
+      });
+    };
+    const header = () => {
+      const panels = container.querySelectorAll("button[aria-expanded]");
+      expect(panels).toHaveLength(1);
+      return panels[0];
+    };
+
+    await renderSession(first, false);
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+
+    // 重挂（虚拟滚动 / 切回会话）时正处于第二轮流式：上一轮这一组仍是
+    // 「已有回答」，挂载后的初始态必须还是折叠。
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderSession(
+      [
+        ...first,
+        { seq: 6, role: "user", text: "继续", ts: null },
+        { seq: 7, role: "assistant", text: "第二轮正在跑", ts: null, live: true },
+      ],
+      true,
+    );
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("keeps a running process open and folds it only when answer text follows", async () => {
     const messages: Message[] = [
       { seq: 1, role: "user", text: "做一下", ts: null },
@@ -1086,5 +1558,136 @@ describe("process run fold timing", () => {
       ),
     ).toEqual(["false", "true"]);
     expect(container.textContent).toContain("第二轮分析");
+  });
+});
+
+describe("scroll position preservation and modal dialog cleanup across tab switches", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const makeMessages = (count: number): Message[] =>
+    Array.from({ length: count }, (_, i) => ({
+      seq: i + 1,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `message ${i + 1}`,
+      ts: null,
+    }));
+
+  function configureScrollBox(el: HTMLDivElement, scrollHeight: number, clientHeight = 500) {
+    Object.defineProperty(el, "scrollHeight", { configurable: true, value: scrollHeight });
+    Object.defineProperty(el, "clientHeight", { configurable: true, value: clientHeight });
+  }
+
+  it("preserves a scrolled-up reading position across keep-alive hide/reveal and starts at tail after LRU unmount", async () => {
+    const session: SessionState = { ...EMPTY_SESSION, messages: makeMessages(20) };
+    const renderView = async (visible: boolean, nextSession = session) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={nextSession}
+            streaming={false}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+            visible={visible}
+          />,
+        );
+      });
+    };
+
+    await renderView(true);
+    const scroller = container.querySelector<HTMLDivElement>(".overflow-y-auto")!;
+    configureScrollBox(scroller, 3000, 500);
+
+    // User scrolls up away from the tail to y = 420.
+    await act(async () => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      scroller.scrollTop = 420;
+    });
+
+    // Hide tab (switch away), simulate an external browser reset to 0 while hidden, then reveal.
+    await renderView(false);
+    scroller.scrollTop = 0;
+    await renderView(true);
+    expect(scroller.scrollTop).toBe(420);
+
+    // Unmount (simulates LRU eviction) and remount: lands at the tail instead of a stale pixel offset.
+    await act(async () => root.render(null));
+    await renderView(true);
+    const remountedScroller = container.querySelector<HTMLDivElement>(".overflow-y-auto")!;
+    configureScrollBox(remountedScroller, 3000, 500);
+    await renderView(false);
+    await renderView(true);
+    expect(remountedScroller.scrollTop).toBe(2500);
+  });
+
+  it("closes an open PlanReviewCard modal dialog when the timeline becomes hidden", async () => {
+    const planMessage: Message = {
+      seq: 1,
+      role: "plan_review",
+      text: "",
+      ts: null,
+      planReview: {
+        planId: "plan-1",
+        engine: "claude",
+        sessionId: "s-1",
+        workspacePath: "/ws",
+        runId: "run-1",
+        revision: 1,
+        title: "Refactor plan",
+        content: "# Refactor\n\nStep 1",
+        contentHash: "abc",
+        complete: true,
+        reviewKind: "native_request",
+        nativePlanId: "native-1",
+        execPermission: "auto",
+        status: "awaiting_review",
+        execution: "not_started",
+        decision: null,
+        decisionIntentAt: null,
+        appliedAt: null,
+        createdAt: 1,
+        updatedAt: 1,
+        supersededBy: null,
+      },
+    };
+    const session: SessionState = { ...EMPTY_SESSION, messages: [planMessage] };
+    const renderView = async (visible: boolean) => {
+      await act(async () => {
+        root.render(
+          <MessageTimeline
+            session={session}
+            streaming={false}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+            visible={visible}
+          />,
+        );
+      });
+    };
+
+    await renderView(true);
+    const viewFullBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes(i18n.t("chat.planReviewViewFull")),
+    );
+    expect(viewFullBtn).toBeDefined();
+    await act(async () => {
+      viewFullBtn!.click();
+    });
+    expect(container.querySelector("dialog")).not.toBeNull();
+
+    // Hiding the timeline must close/unmount the modal dialog so the page never goes inert.
+    await renderView(false);
+    expect(container.querySelector("dialog")).toBeNull();
   });
 });

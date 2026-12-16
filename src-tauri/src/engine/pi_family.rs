@@ -71,7 +71,7 @@ pub(crate) fn served_models_path(run_id: &str) -> std::path::PathBuf {
 pub(crate) fn loads_served_model_bridge(engine: &str, req: &SendRequest) -> bool {
     match engine {
         "omp" => !acp_plan_requested(req),
-        "pi" => req.allowed_tools.is_none(),
+        "pi" => req.allowed_tools.is_none() && !req.no_tools,
         _ => false,
     }
 }
@@ -560,9 +560,24 @@ impl Engine for PiFamilyEngine {
         self.id == "pi"
     }
 
+    /// 零工具轮次只对 pi 开放：`--no-tools` 卸掉内置与扩展工具，
+    /// `--no-mcp` 不连 MCP，`--no-extensions` 不加载任何扩展（含提问桥），
+    /// `--no-session` 不落盘会话（rpc 的 get_state 照样给 sessionId）。
+    fn supports_no_tools(&self) -> bool {
+        self.id == "pi"
+    }
+
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
         let mut cmd = command_for_binary(bin);
-        if let Some(tools) = req.allowed_tools.as_deref() {
+        if req.no_tools {
+            if self.id != "pi" || req.allowed_tools.is_some() || req.computer_use == Some(true) {
+                return Err(
+                    "tool-less runs are only supported on Pi without tool lists or computer use"
+                        .into(),
+                );
+            }
+            cmd.args(["--no-tools", "--no-mcp", "--no-extensions", "--no-session"]);
+        } else if let Some(tools) = req.allowed_tools.as_deref() {
             if self.id != "pi"
                 || tools.is_empty()
                 || tools
@@ -601,7 +616,7 @@ impl Engine for PiFamilyEngine {
         } else if rpc_mode {
             cmd.arg("--mode");
             cmd.arg("rpc");
-            if req.allowed_tools.is_none() {
+            if req.allowed_tools.is_none() && !req.no_tools {
                 cmd.arg("--extension");
                 cmd.arg(ensure_pi_ask_bridge()?);
             }
@@ -1071,10 +1086,22 @@ fn parse_pi_family_line_with_sidecar(
         }
         "tool_execution_end" => {
             let name = value.get("toolName").and_then(Value::as_str).unwrap_or("");
-            let result = value.get("result");
+            // pi 只在事件顶层报告 isError（omp 在 result 里也带一份）；并进
+            // result，前端才能把失败的编辑与成功区分开（不误报 file-changed）。
+            let mut result = value.get("result").cloned();
+            if value.get("isError").and_then(Value::as_bool) == Some(true) {
+                result = Some(match result {
+                    Some(Value::Object(mut fields)) => {
+                        fields.insert("isError".into(), Value::Bool(true));
+                        Value::Object(fields)
+                    }
+                    Some(Value::String(text)) => serde_json::json!({"text":text,"isError":true}),
+                    content => serde_json::json!({"content":content,"isError":true}),
+                });
+            }
             out.push(super::tool_result_patch_with_id(
                 name,
-                result,
+                result.as_ref(),
                 value.get("toolCallId").and_then(Value::as_str),
             ));
         }
@@ -1404,6 +1431,7 @@ mod tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         }
     }
 
@@ -1540,6 +1568,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let ws = std::env::temp_dir().join(format!(
             "ccgui-next-omp-plan-ws-{}",
@@ -1579,6 +1608,11 @@ mod tests {
         // 回合结束由 omp_acp 驱动恢复；这里直接验证恢复账不残留。
         built.mcp_restore.unwrap().restore();
         assert!(!ws.join(".omp").join("mcp.json").exists());
+        // Left pointing at the deleted dir, HOME broke later tests that read it.
+        match previous_home {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1849,6 +1883,31 @@ mod tests {
             [EngineEvent::Generation { active: true }] => {}
             other => panic!("expected generation start, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_run_after_a_response_reads_as_a_tool_in_run_activity() {
+        // pi / omp mark only the response start; message_end's usage report
+        // has to close it, or a long tool reads as "model writing" and a
+        // silent command trips the run-activity panel's stall warning.
+        let id = "pi-family-tool-run-activity";
+        for line in [
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Running build"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":10,"output":5}}}"#,
+            r#"{"type":"tool_execution_start","toolName":"bash","toolCallId":"c1","args":{"command":"sleep 300"}}"#,
+        ] {
+            let mut out = Vec::new();
+            parse_pi_family_line(line, &mut out);
+            for event in &out {
+                super::super::activity::observe(id, "omp", event);
+            }
+        }
+        let snapshot = super::super::activity::snapshot(&[id.to_string()]);
+        super::super::activity::end(id);
+        assert_eq!(snapshot[0].response_since_ms, None, "the response ended at message_end");
+        assert_eq!(snapshot[0].tools.len(), 1);
+        assert_eq!(snapshot[0].tools[0].detail.as_deref(), Some("sleep 300"));
     }
 
     #[test]
@@ -2263,6 +2322,57 @@ mod tests {
         }
     }
 
+    /// pi 1.3.0 failed edit, verbatim shape: isError only at the event top
+    /// level. It must reach the frontend inside `result`, or the failed edit
+    /// is indistinguishable from success.
+    #[test]
+    fn tool_execution_end_folds_top_level_is_error_into_result() {
+        let parse = |line: serde_json::Value| {
+            let mut out = Vec::new();
+            parse_pi_family_line(&line.to_string(), &mut out);
+            match out.into_iter().next() {
+                Some(EngineEvent::Message { result, .. }) => result,
+                _ => panic!("expected tool result"),
+            }
+        };
+        let failed = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_fail",
+            "toolName": "edit",
+            "result": { "content": [{ "type": "text", "text": "Could not find the exact text in a.txt." }], "details": {} },
+            "isError": true
+        }));
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("isError")),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("details")),
+            Some(&serde_json::json!({}))
+        );
+
+        for raw in [serde_json::json!("failed"), serde_json::json!({"isError":false}), Value::Null] {
+            let result = parse(serde_json::json!({
+                "type":"tool_execution_end", "toolName":"edit", "isError":true, "result":raw
+            })).unwrap();
+            assert_eq!(result["isError"], true);
+            if raw.is_string() {
+                assert_eq!(result["text"], raw);
+            }
+        }
+        let succeeded = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_ok",
+            "toolName": "edit",
+            "result": { "content": [], "details": { "diff": "-1 hello\n+1 hi" } },
+            "isError": false
+        }));
+        assert_eq!(
+            succeeded,
+            Some(serde_json::json!({ "content": [], "details": { "diff": "-1 hello\n+1 hi" } }))
+        );
+    }
+
     #[test]
     fn tool_execution_start_carries_todo_payload() {
         let line = serde_json::json!({
@@ -2553,6 +2663,7 @@ mod tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let args: Vec<String> = built
@@ -2583,6 +2694,7 @@ mod tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let payload = built.stdin_payload.expect("rpc stdin payload");
@@ -2640,6 +2752,7 @@ mod tests {
             computer_use: None,
             memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let args: Vec<String> = built
