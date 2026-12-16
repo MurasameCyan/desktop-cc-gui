@@ -374,6 +374,9 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
 - **Skipping a question no longer raises a bogus permission card**: a skip used to be sent as a denial, so CodeBuddy recorded it in the turn's permission denials, the app showed a "permission required" card plus a system notification, and the model received an error result. It now sends CodeBuddy's native skip and the turn continues. An empty answer counts as a skip; a malformed answer fails before submission and leaves the card retryable; declined or skipped questions are no longer parsed into a grant card.
 - **Long CLI model names are fully readable** (#1482, fixes #1477): the model flyout widens to fit its content up to 480px, opens on whichever side has room with 16px from the viewport edge, and wraps model names and descriptions instead of truncating them, including unbroken long strings. The composer trigger's hover tooltip now carries the full model name, the model ID when it differs and the effort level. The width is locked to what it was before a search, so filtering out long names no longer shifts the flyout or the search field; closing the menu by clicking outside also clears the search; channel names wrap to show the full name and expanding the channel list no longer widens the flyout.
 - **One fork entry per turn**: when tool calls split a reply into several segments, each segment used to show its own fork icon. The entry now appears only on the last segment of the turn, reveals on hover or keyboard focus, keeps copy always visible, and stays in place as a disabled placeholder while streaming.`,
+    },
+  },
+  {
     version: "1.2.2",
     date: "2026-11-05",
     content: {
