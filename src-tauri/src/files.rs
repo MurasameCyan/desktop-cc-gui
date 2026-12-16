@@ -1,10 +1,8 @@
 use base64::Engine as _;
 use encoding_rs::GBK;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-
-use crate::paths::{canonicalize_lenient, RelayToolsBoundary};
 
 const MAX_READ_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -466,18 +464,17 @@ pub(crate) fn read_scoped_image(
 }
 
 pub(crate) fn ensure_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
-    ensure_allowed_with(path, db, &RelayToolsBoundary::new()?, false)
+    ensure_allowed_with(path, db, &crate::paths::RelayToolsBoundary::new()?, false)
 }
 
 pub(crate) fn ensure_tree_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
-    ensure_allowed_with(path, db, &RelayToolsBoundary::new()?, true)
+    ensure_allowed_with(path, db, &crate::paths::RelayToolsBoundary::new()?, true)
 }
 
-/// Native clipboard consumers do not call our guard for each copied child.
-/// Inspect the tree before exporting it, including nested canonical aliases;
-/// visited directories bound cycles without reading any file contents.
+/// Native clipboard consumers bypass per-child app checks, so validate every
+/// item in an exported directory tree, including canonical aliases.
 pub(crate) fn ensure_export_allowed(path: &str, db: &crate::db::Db) -> Result<PathBuf, String> {
-    let boundary = RelayToolsBoundary::new()?;
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
     let root = ensure_allowed_with(path, db, &boundary, true)?;
     if !root.is_dir() {
         return Ok(root);
@@ -485,13 +482,12 @@ pub(crate) fn ensure_export_allowed(path: &str, db: &crate::db::Db) -> Result<Pa
     let mut pending = vec![root.clone()];
     let mut visited = std::collections::HashSet::new();
     while let Some(dir) = pending.pop() {
-        if visited.contains(&dir) {
+        if !visited.insert(dir.clone()) {
             continue;
         }
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|error| format!("read {}: {error}", dir.display()))?;
-        visited.insert(dir);
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|error| format!("read {}: {error}", dir.display()))?
+        {
             let entry = entry.map_err(|error| format!("read export entry: {error}"))?;
             let resolved = boundary.ensure_tree(&entry.path())?;
             if resolved.is_dir() {
@@ -505,11 +501,9 @@ pub(crate) fn ensure_export_allowed(path: &str, db: &crate::db::Db) -> Result<Pa
 fn ensure_allowed_with(
     path: &str,
     db: &crate::db::Db,
-    boundary: &RelayToolsBoundary,
+    boundary: &crate::paths::RelayToolsBoundary,
     include_ancestors: bool,
 ) -> Result<PathBuf, String> {
-    // No trim: a trailing-space filename is a real, distinct path. Only a
-    // whitespace-only input is rejected as empty.
     if path.trim().is_empty() {
         return Err("empty path".to_string());
     }
@@ -548,7 +542,7 @@ pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// a directory, otherwise its parent (granting a single file would not cover
 /// its siblings, which is never what the file-tree user wants).
 fn grant_dir_for(path: &str) -> Result<PathBuf, String> {
-    let resolved = RelayToolsBoundary::new()?.ensure_path(Path::new(path))?;
+    let resolved = crate::paths::RelayToolsBoundary::new()?.ensure_path(Path::new(path))?;
     let dir = if resolved.is_dir() {
         resolved
     } else {
@@ -621,12 +615,12 @@ fn list_dir_blocking(
     path: &str,
     git_ignore_root: Option<&str>,
 ) -> Result<Vec<DirEntry>, String> {
-    let boundary = RelayToolsBoundary::new()?;
-    let dir = ensure_allowed_with(path, db, &boundary, false)?;
+    let dir = ensure_allowed(path, db)?;
     let ignore_root = git_ignore_root
-        .map(|root| ensure_allowed_with(root, db, &boundary, false))
+        .map(|root| ensure_allowed(root, db))
         .transpose()?;
     let entries = std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
     let raw: Vec<(String, Option<std::fs::Metadata>)> = entries
         .flatten()
         .filter(|entry| boundary.ensure_path(&entry.path()).is_ok())
@@ -852,14 +846,6 @@ pub async fn create_file(
     .map_err(|e| e.to_string())?
 }
 
-fn rename_item_blocking(db: &crate::db::Db, from: &str, to: &str) -> Result<(), String> {
-    let boundary = RelayToolsBoundary::new()?;
-    let src = ensure_allowed_with(from, db, &boundary, true)?;
-    let dst = ensure_allowed_with(to, db, &boundary, true)?;
-    std::fs::rename(&src, &dst)
-        .map_err(|e| format!("rename {} -> {}: {e}", src.display(), dst.display()))
-}
-
 #[tauri::command]
 pub async fn rename_item(
     db: tauri::State<'_, Arc<crate::db::Db>>,
@@ -870,6 +856,14 @@ pub async fn rename_item(
     tauri::async_runtime::spawn_blocking(move || rename_item_blocking(&db, &from, &to))
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn rename_item_blocking(db: &crate::db::Db, from: &str, to: &str) -> Result<(), String> {
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
+    let src = ensure_allowed_with(from, db, &boundary, true)?;
+    let dst = ensure_allowed_with(to, db, &boundary, true)?;
+    std::fs::rename(&src, &dst)
+        .map_err(|e| format!("rename {} -> {}: {e}", src.display(), dst.display()))
 }
 
 /// Move `path` to the OS trash in-process. On macOS the trash crate defaults
@@ -934,7 +928,7 @@ fn copy_destination_name(source: &Path, is_dir: bool, counter: u32) -> Result<St
 fn copy_dir_recursive_with(
     src: &Path,
     dst: &Path,
-    boundary: &RelayToolsBoundary,
+    boundary: &crate::paths::RelayToolsBoundary,
     copy_file: &mut impl FnMut(&Path, &Path) -> Result<u64, String>,
 ) -> Result<(), String> {
     boundary.ensure_tree(src)?;
@@ -972,7 +966,7 @@ fn copy_item_into_dir_with(
     prefer_original_name: bool,
     copy_file: &mut impl FnMut(&Path, &Path) -> Result<u64, String>,
 ) -> Result<PathBuf, String> {
-    let boundary = RelayToolsBoundary::new()?;
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
     let source = boundary.ensure_tree(source)?;
     let source = source.as_path();
     let target_dir = boundary.ensure_path(target_dir)?;
@@ -994,11 +988,11 @@ fn copy_item_into_dir_with(
             .find(|candidate| !candidate.exists())
             .ok_or_else(|| "too many copies exist".to_string())?;
     }
-    boundary.ensure_tree(&destination)?;
     // A unique staged name isolates concurrent copies; only this operation's
     // temporary item is ever cleaned up. It does not embed the source name:
     // a long name plus the suffix would exceed the 255-unit name limit and
     // fail a copy whose real destination fits.
+    boundary.ensure_tree(&destination)?;
     let temporary = target_dir.join(format!(".ccgui-copying-{}", uuid::Uuid::new_v4()));
     boundary.ensure_path(&temporary)?;
     if is_dir {
@@ -1008,7 +1002,9 @@ fn copy_item_into_dir_with(
     let copy_result = if is_dir {
         copy_dir_recursive_with(source, &temporary, &boundary, copy_file)
     } else {
-        copy_file(source, &temporary).map(|_| ())
+        let source = boundary.ensure_tree(source)?;
+        let temporary = boundary.ensure_path(&temporary)?;
+        copy_file(&source, &temporary).map(|_| ())
     };
     if let Err(error) = copy_result {
         return Err(remove_partial_copy(&temporary, is_dir, error));
@@ -1280,6 +1276,17 @@ fn copy_item_into_dir(
     )
 }
 
+#[tauri::command]
+pub async fn duplicate_item(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    path: String,
+) -> Result<FileOpResult, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || duplicate_item_blocking(&db, &path))
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn duplicate_item_blocking(db: &crate::db::Db, path: &str) -> Result<FileOpResult, String> {
     let source = ensure_tree_allowed(path, db)?;
     let meta = std::fs::symlink_metadata(&source)
@@ -1295,17 +1302,6 @@ fn duplicate_item_blocking(db: &crate::db::Db, path: &str) -> Result<FileOpResul
         path: destination.to_string_lossy().into_owned(),
         is_dir: meta.is_dir(),
     })
-}
-
-#[tauri::command]
-pub async fn duplicate_item(
-    db: tauri::State<'_, Arc<crate::db::Db>>,
-    path: String,
-) -> Result<FileOpResult, String> {
-    let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || duplicate_item_blocking(&db, &path))
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1443,7 +1439,7 @@ fn search_text_blocking(
     query: &str,
 ) -> Result<Vec<SearchHit>, String> {
     use std::io::BufRead;
-    let boundary = RelayToolsBoundary::new()?;
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
     let root = ensure_allowed_with(path, db, &boundary, false)?;
     let needle = query.trim().to_string();
     if needle.is_empty() {
@@ -1530,7 +1526,7 @@ fn list_file_index_blocking(
     path: &str,
     include_ignored: bool,
 ) -> Result<Vec<FileIndexEntry>, String> {
-    let boundary = RelayToolsBoundary::new()?;
+    let boundary = crate::paths::RelayToolsBoundary::new()?;
     let root = ensure_allowed_with(path, db, &boundary, false)?;
     let mut out: Vec<FileIndexEntry> = Vec::new();
     let walker = ignore::WalkBuilder::new(&root)
@@ -1868,6 +1864,8 @@ mod tests {
             let root = home.to_string_lossy();
             assert!(ensure_tree_allowed(&root, db).is_err());
             assert!(ensure_tree_allowed(&ordinary.to_string_lossy(), db).is_ok());
+            assert!(ensure_export_allowed(&root, db).is_err());
+            assert!(ensure_export_allowed(&ordinary.parent().unwrap().to_string_lossy(), db).is_ok());
             assert!(copy_item_into_dir(home, true, &destination.0, true).is_err());
             assert!(duplicate_item_blocking(db, &root).is_err());
             assert!(rename_item_blocking(db, &root, &home.with_file_name("moved").to_string_lossy()).is_err());
@@ -2100,7 +2098,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&destination.0).unwrap().count(), 0);
 
         let retry = copy_item_into_dir(&directory, true, &destination.0, true).unwrap();
-        assert_eq!(retry.file_name(), Some(std::ffi::OsStr::new("assets")));
+        assert_eq!(retry, destination.0.join("assets"));
         assert_eq!(std::fs::read(retry.join("a.txt")).unwrap(), b"a");
         assert_eq!(std::fs::read(retry.join("b.txt")).unwrap(), b"b");
     }
@@ -2254,8 +2252,7 @@ mod tests {
         std::fs::write(&file, b"hi").unwrap();
 
         let pasted = copy_item_into_dir(&file, false, &destination.0, true).unwrap();
-        assert_eq!(pasted.file_name(), Some(std::ffi::OsStr::new(&name)));
-        assert_eq!(std::fs::read(&pasted).unwrap(), b"hi");
+        assert_eq!(pasted, destination.0.join(&name));
         let duplicated = copy_item_into_dir(&file, false, &source.0, false).unwrap();
         assert_eq!(std::fs::read(duplicated).unwrap(), b"hi");
     }
