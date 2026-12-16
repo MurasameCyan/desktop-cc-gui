@@ -136,6 +136,8 @@ pub(super) fn scan_agy_summary(
         .count() as i64;
 
     ScanSummary {
+        native_title: None,
+        native_title_error: None,
         title,
         preview,
         first_ts,
@@ -225,6 +227,8 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         text,
         ts: ts_ms.map(|n| n.to_string()),
         path: None,
+        compact_command_seq: None,
+        tool_call_id: None,
         args: None,
         result: None,
         todos: None,

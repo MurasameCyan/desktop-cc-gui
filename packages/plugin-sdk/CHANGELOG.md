@@ -1,5 +1,20 @@
 # @ccgui/plugin-sdk changelog
 
+## 0.3.28 — 2026-12-05
+
+- 新增权限 `mcp:tool` 与 `ctx.mcp.registerTool(def)`：插件向本机「设置 → MCP 服务」开放工具，返回 `Disposer`。用户开着 MCP 服务时，连上的外部应用（如 Nengyong Bot）在 `tools/list` 里看到它，名为 `<pluginId>__<key>`，调用由桌面窗口在插件上下文中执行。
+  - `PluginMcpToolDef`：`key` 小写字母开头、只含小写字母 / 数字 / 下划线、最长 40；`description` 必填（最长 2000）；`inputSchema` 根须是 `{ type: "object" }`，缺省为不收参数；`run(args)` 的参数来自外部应用、未经校验，返回值须能 JSON 序列化，抛错以错误消息作为失败结果。不合规的 def 在注册时抛可读错误。
+  - 同一 key 重新注册即覆盖；插件卸载（或调用返回的 Disposer）时撤下。设置页「开放的工具」列出插件开放的工具与来源插件。桌面专属，Web 访问端注册无效果。
+  - 依赖它的插件声明 `sdkVersion: ">=0.3.28"`；旧宿主不认识 `mcp:tool`，安装时会拒绝。
+- `contract-check.ts` 补齐 `PluginMcpToolDef` 与 `mcp` 能力组的双向断言与 key 对齐。
+
+## 0.3.27 — 2026-11-27
+
+- `FileChangedEvent` 新增可选 `preview`：多文件编辑优先读结果里的 `details.perFileResults[]`（每项各取自己的 `path` 与 `diff`，某项无 `diff` 时不混用其他文件的 `input` 原文）；单文件优先读 `details.diff`，否则取编辑类工具（Edit / Write / MultiEdit / apply_patch / OMP hashline edit 等）调用参数里的 `patch` / `diff`、`input`（patch 原文）、`content`、`old_string` + `new_string` 或 `edits[]`，生成面向展示的改动预览（新内容按 `+` 行、old→new 按 `-`/`+` 行；不是可直接应用的 patch）。上限 8 KB，超出部分以「预览已截断」收尾。
+- 行为变化：参数与结果分两条 `message` 到达的引擎按 `toolCallId` 关联，并兼容结果的 `details.resolvedPath` 与 `details.perFileResults[]`。此前这类调用（如 Claude 编辑与 OMP `write`）因结果行缺少 `details.path` 而发 `tool-finished`，成功后现改发 `file-changed`；失败结果（`isError` / `is_error`）与非文件 URI 目标（`proc://`、`xd://`、`agent://` 等）不发 `file-changed`，继续发 `tool-finished`。
+- OMP hashline / apply_patch 的路径解析支持含 `]`、`#` 的路径与 `*** … File:` 头；多文件调用按工作区相对路径去重后各发一条 `file-changed`（`eventId` 带 `:file:<index>` 后缀），单文件调用形状不变。没有逐文件 diff 的多文件调用省略 `preview`。
+- 该字段走既有 `runtime.events.read` 权限（含文件改动预览文本）；依赖它的插件声明 `sdkVersion: ">=0.3.27"`，旧宿主不会提供该字段。
+
 ## 0.3.26 — 2026-11-05
 
 - `ctx.sessions.supportsResume` 标记宿主支持续接已有原生会话；`startRun` 新增可选 `sessionId`。省略或传 `null` 时继续新建会话，依赖续接能力的插件应声明 `sdkVersion: ">=0.3.26"`。

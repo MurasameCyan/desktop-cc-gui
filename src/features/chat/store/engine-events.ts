@@ -1,12 +1,16 @@
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
+import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import type { EngineEventPayload } from "@/lib/events";
 import {
   applyPlanDraft,
   applyPlanReview,
-  applyPlanSettled,
+  movePendingPlanReviews,
+  patchPlanReview,
+  updatePendingPlanReviews,
 } from "./plan-review";
 import { errorText } from "@/lib/errors";
+import i18n from "@/lib/i18n";
 import { pendingWorkspaceOfKey, dedupeTabs, persistTabs, sessionKey } from "./persistence";
 import {
   notifyTurnComplete,
@@ -17,28 +21,28 @@ import {
   notifyPermissionRequest,
 } from "@/lib/notifications";
 import { planRevisionStatus, turnAwaitsUser, turnReplyText } from "./turn-notice";
+import { turnStartIndex } from "../internal-rows";
 import { migrateSessionContributions } from "./session-contributions";
 import { moveComposerState } from "./attachments";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import {
   EMPTY_SESSION,
   appendToolMessages,
-  applyStreamParts,
+  applyPendingStream,
   bufferStreamPart,
   drainPending,
-  dropOrphanRun,
+  staleRunKey,
   migratePendingStream,
-  moveRetryingFlag,
-  moveStreamingFlag,
+  moveSessionFlag,
   patchSession,
   resolveSessionEffort,
   resolveSessionModel,
   rememberSettledRun,
   routeRun,
   runRouting,
+  settledRuns,
   scheduleDeltaFlush,
-  setRetryingFlag,
-  setStreamingFlag,
+  setSessionFlag,
   settleLiveRows,
   touchRun,
   untrackRun,
@@ -55,7 +59,13 @@ import {
   takeAskEditor,
   type AskLoop,
 } from "./ask-loop";
-import { mergeUsage, parseUsage, reportedContextWindow, type ParsedUsage } from "../usage";
+import {
+  mergeUsage,
+  occupancyUsageOf,
+  parseUsage,
+  reportedContextWindow,
+  type ParsedUsage,
+} from "../usage";
 import type {
   RegisteredInternalMessageCapture,
 } from "@/features/plugins/runtime/hooks";
@@ -456,10 +466,10 @@ export function flushInternalFrameDelta(runId: string): string {
 }
 
 function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {
-  // Plan-review kinds ride the same run envelope but have no runtime-event
-  // projection; skip them so the transport normalizer only sees kinds from
-  // its own union (normalizeEngineEvent returns null for them anyway).
+  // Live tool permission details belong to the approval card. Plan-review
+  // events have no runtime-event projection.
   if (
+    (event.kind === "question" && (event.data as { permission?: unknown } | null)?.permission) ||
     event.kind === "plan_draft" ||
     event.kind === "plan_review" ||
     event.kind === "plan_review_settled"
@@ -474,7 +484,13 @@ function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFac
     occurredAt: new Date().toISOString(),
     ...(terminal ? { terminal } : {}),
   });
-  if (normalized) dispatchRuntimeEvent(normalized);
+  if (normalized) {
+    // 一次工具调用可能改多个文件（hashline / apply_patch），normalizer 以
+    // 数组返回多条 file-changed；其余事件仍是单个对象。
+    for (const item of Array.isArray(normalized) ? normalized : [normalized]) {
+      dispatchRuntimeEvent(item);
+    }
+  }
 }
 
 /**
@@ -627,6 +643,10 @@ function applyModelDisplay(
         [key]: {
           ...cur,
           activeModel: model,
+          // What the engine says it runs is response-side evidence; the launch
+          // resolver must never start a turn with the name recorded here
+          // (#1554). `model` is the value the rows were just stamped with.
+          reportedModel: model,
           messages,
         },
       },
@@ -849,9 +869,10 @@ function onMessage(
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
+  const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(prev.messages);
+    const settled = settleLiveRows(applyPendingStream(prev, pending));
     if (!text) {
       return {
         bySession: {
@@ -873,6 +894,7 @@ function onMessage(
             ...settled,
             {
               role: "assistant",
+              ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
               text,
               ts: new Date().toISOString(),
               model: stampedModel(deps, event.engine, key),
@@ -928,6 +950,13 @@ function onSession(
   deps: EngineEventDeps,
 ) {
   const nativeId = event.data as string;
+  // Init can arrive after this event: SessionStart hooks emit
+  // `system/hook_started` (with a session_id) before `system/init`, and the
+  // backend records the advertised command list only when init is parsed.
+  // This is a best-effort refresh; `onDone` invalidates again once the first
+  // turn settles, so a catalog fetched during the hook window is not cached
+  // for its full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   const lifecycle = runLifecycles.get(event.runId);
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
@@ -1077,8 +1106,8 @@ function onSession(
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
     const attachments = moveComposerState(s, fromKey, newKey);
-    const streamingByKey = moveStreamingFlag(s.streamingByKey, fromKey, newKey);
-    const retryingByKey = moveRetryingFlag(s.retryingByKey, fromKey, newKey);
+    const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
+    const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
       s.active &&
       s.active.engine === event.engine &&
@@ -1090,6 +1119,7 @@ function onSession(
       bySession,
       drafts,
       ...attachments,
+      pendingPlanReviewsByKey: movePendingPlanReviews(s.pendingPlanReviewsByKey, fromKey, newKey),
       streamingByKey,
       retryingByKey,
       active: activeNext,
@@ -1205,7 +1235,7 @@ export async function reapOrphanedRuns(
       touchRun(runId);
       continue;
     }
-    const key = dropOrphanRun(runId);
+    const key = staleRunKey(runId);
     if (key !== undefined) orphaned.push([runId, key]);
   }
   settleOrphanedRuns(set, orphaned);
@@ -1219,6 +1249,14 @@ export function settleOrphanedRuns(
   orphaned: Array<[string, string]>,
 ) {
   if (orphaned.length === 0) return;
+  for (const [runId] of orphaned) {
+    runRouting.delete(runId);
+    untrackRun(runId);
+    recordTerminal(runId, "error");
+  }
+  // A replacement run may already own this session's buffer when liveRuns
+  // answers. Retire the orphan without stopping or draining its replacement.
+  const runningKeys = new Set(runRouting.values());
   for (const [runId, key] of orphaned) {
     dropRunUsage(runId);
     // An orphaned run is exactly the case where done/error never arrive
@@ -1227,21 +1265,28 @@ export function settleOrphanedRuns(
     // deliver the terminal afterTurn — otherwise the lifecycle and capture
     // buffer leak and a plugin that saw onTurnStarted waits forever.
     const buffered = flushInternalFrameDelta(runId);
-    if (buffered) bufferStreamPart(key, "delta", buffered, null);
+    if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
     finishRunLifecycle(runId, "failed");
   }
-  for (const [, key] of orphaned) retryingKeys.delete(key);
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
-    for (const [, key] of orphaned) {
-      streamingByKey = setStreamingFlag(streamingByKey, key, false);
-      retryingByKey = setRetryingFlag(retryingByKey, key, false);
+    for (const [runId, key] of orphaned) {
+      if (runningKeys.has(key)) continue;
+      retryingKeys.delete(key);
+      const pending = drainPending(key);
+      streamingByKey = setSessionFlag(streamingByKey, key, false);
+      retryingByKey = setSessionFlag(retryingByKey, key, false);
       const cur = bySession[key];
       if (cur?.streaming || cur?.retry) {
         if (bySession === s.bySession) bySession = { ...s.bySession };
-        bySession[key] = { ...cur, streaming: false, turnStartedAt: null, retry: null, compaction: null };
+        bySession[key] = {
+          ...cur,
+          messages: settleLiveRows(applyPendingStream(cur, pending, cur.activeModel, cur.activeEffort)),
+          settledRunIds: rememberSettledRun(cur, runId),
+          streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null,
+        };
       }
     }
     return { bySession, streamingByKey, retryingByKey };
@@ -1255,12 +1300,15 @@ function onUsage(
 ) {
   const parsed = parseUsage(event.data);
   const totals = parsed ? addTurnUsage(event.runId, parsed) : null;
-  // A compaction report carries only the new occupancy, so the window is
-  // taken from the last snapshot that had one: the gauge must not drop to
-  // the assumed 200k just because this report is narrower (see mergeUsage).
+  // Context meter reads occupancy, not a multi-step billing sum: when an
+  // engine carries both (OMP ACP's `context_usage`), feed only occupancy to
+  // `session.usage` while `turnUsage` keeps the billed total for the message
+  // row. A compaction report carries only the new occupancy, so the window is
+  // taken from the last snapshot that had one (see mergeUsage).
   const prev = deps.get().bySession[key]?.usage;
+  const occupancy = occupancyUsageOf(event.data);
   patchSession(deps.set, key, {
-    usage: mergeUsage(event.data, prev),
+    usage: mergeUsage(occupancy, prev),
     ...(totals ? { turnUsage: usageSnapshot(totals) } : {}),
   });
 }
@@ -1299,6 +1347,8 @@ function onError(
   key: string,
   deps: EngineEventDeps,
 ) {
+  const rawError = typeof event.data === "string" ? event.data : "";
+  const errorMessage = localizedEngineError(rawError);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -1311,7 +1361,7 @@ function onError(
   }
   clearRetry(key, deps);
   // A round cannot outlive its turn: the CLI's question died with it.
-  askLoops.delete(key);
+  if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
@@ -1319,30 +1369,15 @@ function onError(
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = settleLiveRows(
-      pending
-        ? applyStreamParts(
-            cur.messages,
-            pending.parts,
-            pending.model ?? (deps.get().models[event.engine] || null),
-            pending.effort ?? stampedEffort(deps, event.engine, key),
-          )
-        : cur.messages,
-    );
+    let messages = settleLiveRows(applyPendingStream(
+      cur, pending, s.models[event.engine],
+      pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
+    ));
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
-    if (durationMs != null) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "assistant") {
-          messages = [
-            ...messages.slice(0, i),
-            { ...messages[i], durationMs },
-            ...messages.slice(i + 1),
-          ];
-          break;
-        }
-      }
+    if (durationMs != null && cur.streaming) {
+      messages = stampReply(messages, turnStartIndex(messages, cur.observedTurn), { durationMs });
     }
     return {
       bySession: {
@@ -1350,15 +1385,15 @@ function onError(
         [key]: {
           ...cur,
           messages,
-          error: event.data as string,
+          error: errorMessage,
           streaming: false,
           turnStartedAt: null,
           turnUsage: null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry and usage bookkeeping so the
@@ -1372,11 +1407,10 @@ function onError(
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
   if (!prev.interrupted) {
-    const errText = typeof event.data === "string" ? event.data : "";
-    if (looksLikeDisconnection(errText)) {
-      void notifyInterrupted(key, errText);
+    if (looksLikeDisconnection(rawError)) {
+      void notifyInterrupted(key, errorMessage);
     } else {
-      void notifyTurnError(key, errText);
+      void notifyTurnError(key, errorMessage);
     }
   }
   void deps.refreshSessionUsage?.(key).catch(() => {});
@@ -1386,6 +1420,20 @@ function onError(
   // own call: that queue stays parked.
   if (!prev.interrupted) deps.drainQueue(key);
   deps.refreshSubagentStatus?.(key);
+}
+
+function localizedEngineError(message: string): string {
+  const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
+  if (message.startsWith(permissionFailure)) {
+    return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
+  }
+  if (message === "CCGUI_QODER_MCP_LOGIN_INCOMPLETE") {
+    return i18n.t("chat.qoderMcpLoginIncomplete");
+  }
+  if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
+    return i18n.t("chat.qoderModelIdUnsupported");
+  }
+  return message;
 }
 
 /**
@@ -1413,7 +1461,7 @@ export function patchGrantBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "grant" || !m.grant) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "grant" || !m.grant) return m;
       changed = true;
       return { ...m, grant: patch(m.grant) };
     });
@@ -1422,11 +1470,11 @@ export function patchGrantBySeq(
   });
 }
 
-/** Patch a question card by its control-protocol request id (the settled
- * event carries the request id, not the row seq). */
+/** Control-protocol request IDs are scoped to the run that issued them. */
 export function patchQuestionByRequestId(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   key: string,
+  runId: string,
   requestId: string,
   patch: (question: NonNullable<Message["question"]>) => NonNullable<Message["question"]>,
 ) {
@@ -1435,9 +1483,12 @@ export function patchQuestionByRequestId(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.role !== "question" || m.question?.requestId !== requestId) return m;
+      const question = m.question;
+      if (m.role !== "question" || question?.runId !== runId || question.requestId !== requestId) return m;
+      const next = patch(question);
+      if (next === question) return m;
       changed = true;
-      return { ...m, question: patch(m.question) };
+      return { ...m, question: next };
     });
     if (!changed) return {};
     return { bySession: { ...s.bySession, [key]: { ...cur, messages } } };
@@ -1457,7 +1508,7 @@ export function patchQuestionBySeq(
     if (!cur) return {};
     let changed = false;
     const messages = cur.messages.map((m) => {
-      if (m.seq !== seq || m.role !== "question" || !m.question) return m;
+      if ((m.actionSeq ?? m.seq) !== seq || m.role !== "question" || !m.question) return m;
       changed = true;
       return { ...m, question: patch(m.question) };
     });
@@ -1483,19 +1534,8 @@ function onPermissionDenied(
   const path = data.path?.trim() || null;
   const message = (data.message ?? "").trim();
   const toolUseId = data.toolUseId?.trim() || null;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // The result line repeats the turn's denials, and its copy can disagree
     // with the mid-turn one on path and text (e.g. a path scraped from the
     // error text vs none in the tool input): the same call id is the same
@@ -1506,31 +1546,16 @@ function onPermissionDenied(
         ((toolUseId !== null && m.grant?.toolUseId === toolUseId) ||
           ((path ? m.path === path : m.text === message) && m.grant?.status !== "declined")),
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "grant",
-              text: message,
-              path,
-              ts: new Date().toISOString(),
-              seq,
-              grant: { status: "pending" as const, toolUseId },
-            },
-          ],
-        },
-      },
-    };
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "grant",
+      text: message,
+      path,
+      ts: new Date().toISOString(),
+      grant: { status: "pending", toolUseId },
+    }];
   });
   // Preview the directory a grant would cover; failure is non-fatal — the
   // backend re-resolves inside grant_root.
@@ -1555,6 +1580,62 @@ function sendAskTerminator(loop: AskLoop, key: string, deps: EngineEventDeps) {
     .catch((error) => patchSession(deps.set, key, { error: errorText(error) }));
 }
 
+const OMP_PERMISSION_KIND_I18N: Record<string, string> = {
+  allow_once: "chat.ompPermissionAllowOnce",
+  allow_always: "chat.ompPermissionAllowAlways",
+  reject_once: "chat.ompPermissionRejectOnce",
+  reject_always: "chat.ompPermissionRejectAlways",
+};
+
+function localizeOmpPermissionQuestions(
+  questions: QuestionSpec[],
+  ompAcpPermission?: { kinds?: Record<string, string> },
+): QuestionSpec[] {
+  if (!ompAcpPermission) return questions;
+  const kinds = ompAcpPermission.kinds ?? {};
+  return questions.map((q) => ({
+    ...q,
+    question: q.question.trim() ? q.question : i18n.t("chat.ompPermissionFallbackTitle"),
+    options: (q.options ?? []).map((opt) => {
+      if (opt.description) return opt;
+      const key = OMP_PERMISSION_KIND_I18N[kinds[opt.label] ?? ""];
+      return key ? { ...opt, description: i18n.t(key) } : opt;
+    }),
+  }));
+}
+
+function onToolPermission(
+  event: ChatEngineEvent,
+  key: string,
+  deps: EngineEventDeps,
+  requestId: string,
+  permission: NonNullable<NonNullable<Message["question"]>["permission"]>,
+  toolUseId?: string | null,
+) {
+  if (event.engine !== "claude" || !permission.toolName || !permission.input) return;
+  let added = false;
+  updateLiveMessages(deps, key, event, (messages) => {
+    if (messages.some((m) => m.question?.permission &&
+      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
+    added = true;
+    return [...messages, {
+      seq: (messages.at(-1)?.seq ?? 0) + 1,
+      role: "question",
+      text: permission.toolName,
+      ts: new Date().toISOString(),
+      question: {
+        runId: event.runId,
+        requestId,
+        toolUseId,
+        permission,
+        questions: [],
+        status: "pending",
+      },
+    }];
+  });
+  if (added) void notifyQuestion(key, permission.toolName);
+}
+
 function onQuestion(
   event: ChatEngineEvent,
   key: string,
@@ -1563,15 +1644,28 @@ function onQuestion(
   const data = event.data as {
     requestId?: string;
     toolUseId?: string | null;
-    input?: { questions?: QuestionSpec[]; extui?: { method?: string } };
+    input?: {
+      questions?: QuestionSpec[];
+      extui?: { method?: string };
+      ompAcpPermission?: { kinds?: Record<string, string> };
+    };
+    permission?: NonNullable<Message["question"]>["permission"];
   };
   const requestId = data.requestId?.trim();
-  const questions = data.input?.questions;
-  if (!requestId || !Array.isArray(questions) || questions.length === 0) return;
+  const permission = data.permission;
+  if (!requestId) return;
+  if (permission) {
+    onToolPermission(event, key, deps, requestId, permission, data.toolUseId);
+    return;
+  }
+  const rawQuestions = data.input?.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
+  const ompPermission = data.input?.ompAcpPermission;
+  const questions = localizeOmpPermissionQuestions(rawQuestions, ompPermission);
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
   // labels travel as its text, so it must not surface as another card.
-  const editing = method === "editor" || method === "input" ? takeAskEditor(key) : undefined;
+  const editing = method === "editor" || method === "input" ? takeAskEditor(key, event.runId) : undefined;
   if (editing) {
     void ipc
       .answerQuestion(editing.runId, requestId, { [editing.base]: editing.text })
@@ -1587,7 +1681,7 @@ function onQuestion(
   // The CLI re-asks a multi-select question with a fresh request id after every
   // answer, so those frames resume the card the round already owns.
   const loop = askLoops.get(key);
-  if (loop && loop.base === frame.base) {
+  if (rpc && loop?.runId === event.runId && loop.base === frame.base) {
     if (loop.phase === "sent") {
       // It re-asked because the editor answer was lost: re-arm and re-send.
       loop.requestId = requestId;
@@ -1609,90 +1703,65 @@ function onQuestion(
     ? frame.selectedCount !== null ||
       declaredMulti(deps.get().bySession[key]?.messages ?? [], frame)
     : spec.multiSelect === true;
-  // Fold unflushed chunks first so the card lands after the streamed text.
-  const pending = drainPending(key);
   let rowSeq = -1;
-  deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
-    const messages = settleLiveRows(base);
+  updateLiveMessages(deps, key, event, (messages) => {
     // A replayed frame (initialize re-arm) must not double-render the card.
     const dup = messages.some(
-      (m) => m.role === "question" && m.question?.requestId === requestId,
+      (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
-    // No new card, but the chunks drained above are out of the buffer now:
-    // keep them (still live, as the scheduled flush would), or the text
-    // streamed before this frame is lost.
-    if (dup) return pending ? { bySession: { ...s.bySession, [key]: { ...cur, messages: base } } } : {};
-    const seq = messages.length ? messages[messages.length - 1].seq + 1 : 1;
-    rowSeq = seq;
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: [
-            ...messages,
-            {
-              role: "question",
-              text: questions[0]?.question ?? "",
-              ts: new Date().toISOString(),
-              seq,
-              question: {
-                requestId,
-                runId: event.runId,
-                toolUseId: data.toolUseId ?? null,
-                // The CLI's runtime rows (free-form Other, done) are not the
-                // question's options: the card answers through the round.
-                questions:
-                  rpc && questions.length === 1
-                    ? [{ ...spec, multiSelect: multi, options: frame.options }]
-                    : questions,
-                status: "pending" as const,
-              },
-            },
-          ],
-        },
+    if (dup) return null;
+    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    return [...messages, {
+      seq: rowSeq,
+      role: "question",
+      text: spec.question ?? "",
+      ts: new Date().toISOString(),
+      question: {
+        requestId,
+        runId: event.runId,
+        toolUseId: data.toolUseId ?? null,
+        ...(ompPermission && { kind: "permission" as const }),
+        // The CLI's runtime rows (free-form Other, done) are not the
+        // question's options: the card answers through the round.
+        questions: rpc && questions.length === 1
+          ? [{ ...spec, multiSelect: multi, options: frame.options }]
+          : questions,
+        status: "pending",
       },
-    };
+    }];
   });
   if (rowSeq > 0 && rpc && multi) {
     openAskLoop(key, { base: frame.base, seq: rowSeq, requestId, runId: event.runId });
   }
-  if (rowSeq > 0) {
-    const qText = spec?.question || questions[0]?.question || "";
-    void notifyQuestion(key, qText);
-  }
+  if (rowSeq > 0) void notifyQuestion(key, spec.question || "");
 }
 
-/** Fold unflushed stream chunks into settled rows, then run a plan-card
- *  transform, so a plan card lands after the text streamed before it (the
- *  same fold the question/grant cards do). */
-function updatePlanMessages(
+/** Fold unflushed chunks before applying a live card update. Returning null
+ * from the transform skips the card and keeps any drained rows live, so a
+ * replay cannot drop buffered text or split the next delta into a new row. */
+function updateLiveMessages(
   deps: EngineEventDeps,
   key: string,
   event: ChatEngineEvent,
   transform: (messages: Message[]) => Message[] | null,
+  review?: PlanReview,
 ) {
   const pending = drainPending(key);
   deps.set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const base = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-        )
-      : cur.messages;
+    // A plan can arrive after done evicted the transcript. The card
+    // alone cannot stand in for a fully loaded page on the next visit.
+    const cur = s.bySession[key] ?? (event.kind === "plan_draft" || event.kind === "plan_review"
+      ? { ...EMPTY_SESSION, historyEvicted: true }
+      : EMPTY_SESSION);
+    const base = applyPendingStream(cur, pending, s.models[event.engine]);
     const next = transform(settleLiveRows(base));
-    if (!next) return {};
-    return { bySession: { ...s.bySession, [key]: { ...cur, messages: next } } };
+    if (!next && !pending) return s;
+    return {
+      bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },
+      ...(next && review && {
+        pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, [review], cur.planReviewResume),
+      }),
+    };
   });
 }
 
@@ -1717,7 +1786,7 @@ function onPlanDraft(event: ChatEngineEvent, key: string, deps: EngineEventDeps)
   const planId = typeof data.planId === "string" ? data.planId.trim() : "";
   const text = typeof data.text === "string" ? data.text : "";
   if (!planId) return;
-  updatePlanMessages(deps, key, event, (messages) =>
+  updateLiveMessages(deps, key, event, (messages) =>
     applyPlanDraft(messages, {
       planId,
       text,
@@ -1745,10 +1814,10 @@ function onPlanReview(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
   const statusOf = () =>
     planRevisionStatus(deps.get().bySession[key]?.messages ?? [], record.planId, record.revision);
-  const before = statusOf();
-  updatePlanMessages(deps, key, event, (messages) =>
-    applyPlanReview(messages, record),
-  );
+  const before = statusOf() ?? deps.get().pendingPlanReviewsByKey[key]?.find(
+    (item) => item.planId === record.planId && item.revision === record.revision,
+  )?.status;
+  updateLiveMessages(deps, key, event, (messages) => applyPlanReview(messages, record), record);
   // Notify a revision once, when it first enters review (new, or upgraded
   // from its draft). A re-broadcast, a replay that moves a deferred or
   // submitting card back, or a stale frame the card rejected stays silent.
@@ -1772,9 +1841,8 @@ function onPlanReviewSettled(
   const revision = typeof data.revision === "number" ? data.revision : -1;
   const status = data.status as PlanReviewStatus;
   if (!planId || revision < 0 || !PLAN_STATUSES.includes(status)) return;
-  updatePlanMessages(deps, key, event, (messages) =>
-    applyPlanSettled(messages, planId, revision, status),
-  );
+  patchPlanReview(deps.set, key, planId, revision, (record) =>
+    record.status === status ? record : { ...record, status }, true);
 }
 
 function onQuestionSettled(
@@ -1782,13 +1850,27 @@ function onQuestionSettled(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const requestId = (event.data as { requestId?: string })?.requestId?.trim();
+  const data = event.data as { requestId?: string; decision?: "allow" | "deny"; status?: "answered" | "dismissed" } | null;
+  const requestId = data?.requestId?.trim();
   if (!requestId) return;
-  patchQuestionByRequestId(deps.set, key, requestId, (question) =>
-    question.status === "pending" ? { ...question, status: "cancelled" as const } : question,
-  );
+  patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
+    if (question.status !== "pending") return question;
+    if (question.permission) {
+      return {
+        ...question,
+        status: data?.decision === "allow" ? "answered" :
+          data?.decision === "deny" ? "dismissed" : "cancelled",
+        permission: { toolName: question.permission.toolName },
+      };
+    }
+    if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
+      return { ...question, status: data.status };
+    }
+    return data?.decision ? question : { ...question, status: "cancelled" };
+  });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
-  if (askLoops.get(key)?.requestId === requestId) askLoops.delete(key);
+  const loop = askLoops.get(key);
+  if (loop?.runId === event.runId && loop.requestId === requestId) askLoops.delete(key);
 }
 
 function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
@@ -1819,7 +1901,7 @@ function onRetry(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   }
   retryingKeys.add(key);
   if (!deps.get().retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, true) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, true) }));
   }
   patchSession(deps.set, key, {
     retry: {
@@ -1838,7 +1920,7 @@ function clearRetry(key: string, deps: EngineEventDeps) {
   const state = deps.get();
   if (state.bySession[key]?.retry) patchSession(deps.set, key, { retry: null });
   if (state.retryingByKey[key]) {
-    deps.set((s) => ({ retryingByKey: setRetryingFlag(s.retryingByKey, key, false) }));
+    deps.set((s) => ({ retryingByKey: setSessionFlag(s.retryingByKey, key, false) }));
   }
 }
 
@@ -1858,9 +1940,26 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
 }
 
+/** A tool-only or failed turn has no reply to stamp. Never search past its
+ * start, even when the prompt is missing on an observing client. */
+function stampReply(messages: Message[], start: number, fields: Partial<Message>): Message[] {
+  for (let i = messages.length - 1; i >= start; i--) {
+    if (messages[i].role !== "assistant") continue;
+    const next = messages.slice();
+    next[i] = { ...messages[i], ...fields };
+    return next;
+  }
+  return messages;
+}
+
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
+  // hook can announce the session before init arrives. Refresh once the turn
+  // settles so a catalog fetched during the hook window is not cached for its
+  // full TTL.
+  if (event.engine === "claude") invalidateSlashCommandCatalog();
   clearRetry(key, deps);
-  askLoops.delete(key);
+  if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const data = event.data as { usage: unknown };
@@ -1875,60 +1974,51 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     );
   }
   // Occupancy for the context meter: the newest single report (claude's one
-  // payload already carries the turn's totals).
+  // payload carries the turn's totals; OMP ACP separates `context_usage` from
+  // the top-level multi-step billing sum).
   const turnTotals = turnUsageTotals.get(event.runId);
-  let settledUsage = mergeUsage(turnTotals ? prev.usage : data.usage, prev.usage);
+  const doneOccupancy = occupancyUsageOf(data.usage);
+  let settledUsage = mergeUsage(turnTotals ? prev.usage : doneOccupancy, prev.usage);
   const finalWindow = reportedContextWindow(data.usage);
   if (finalWindow && settledUsage && typeof settledUsage === "object") {
     settledUsage = { ...settledUsage, model_context_window: finalWindow };
   }
   // The row tells the reader what the reply cost: every report of this run
-  // summed, which for a multi-request reply is more than its last request.
+  // summed (or the top-level billing payload in `done` when no `usage` event
+  // preceded it), which for a multi-request reply is more than its last request.
   turnUsageTotals.delete(event.runId);
   dropStreamDisplayContext(event.runId);
-  const finalUsage = turnTotals
-    ? mergeUsage(usageSnapshot(turnTotals), settledUsage)
-    : settledUsage;
+  // A missing or window-only report can reuse the session's occupancy for
+  // the meter, but cannot tell us what this reply cost.
+  const billing = turnTotals ?? parseUsage(data.usage);
+  const finalUsage = !billing
+    ? null
+    : !turnTotals && doneOccupancy === data.usage
+      ? settledUsage
+      : mergeUsage(usageSnapshot(billing), settledUsage);
   // Fold the turn's last unflushed chunks (the final sink batch can arrive
   // in the same frame as done), then settle every live row: the streamed
   // text the user watched arrive *is* the final message.
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = pending
-      ? applyStreamParts(
-          cur.messages,
-          pending.parts,
-          pending.model ?? (deps.get().models[event.engine] || null),
-          pending.effort ?? stampedEffort(deps, event.engine, key),
-        )
-      : cur.messages;
-    messages = settleLiveRows(messages);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
     const effort = stampedEffort(deps, event.engine, key);
+    const settled = settleLiveRows(applyPendingStream(cur, pending, s.models[event.engine], effort));
     // Stamp usage, durationMs, effort, and model onto the turn's last assistant message.
     // The response check rides along so the settled row keeps the record
     // after the tail indicator (and its badge) unmounts.
     const settledCheck = cur.responseCheck ?? null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") {
-        messages = [
-          ...messages.slice(0, i),
-          {
-            ...messages[i],
-            ...(finalUsage ? { usage: finalUsage } : {}),
-            ...(durationMs != null ? { durationMs } : {}),
-            ...(effort ? { effort } : {}),
-            ...(model ? { model } : {}),
-            ...(settledCheck ? { responseCheck: settledCheck } : {}),
-          },
-          ...messages.slice(i + 1),
-        ];
-        break;
-      }
-    }
+    const start = cur.streaming ? turnStartIndex(settled, cur.observedTurn) : settled.length;
+    const messages = stampReply(settled, start, {
+      ...(finalUsage ? { usage: finalUsage } : {}),
+      ...(durationMs != null ? { durationMs } : {}),
+      ...(effort ? { effort } : {}),
+      ...(model ? { model } : {}),
+      ...(settledCheck ? { responseCheck: settledCheck } : {}),
+    });
     return {
       bySession: {
         ...s.bySession,
@@ -1944,8 +2034,8 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, false),
-      retryingByKey: setRetryingFlag(s.retryingByKey, key, false),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
@@ -1966,15 +2056,18 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
-    void notifyTurnComplete(key, turnReplyText(finalMessages), turnAwaitsUser(finalMessages));
+    const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
+    void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
     deps.drainQueue(key);
-    // Claude's result line reports the turn's summed usage (every request of
-    // the turn added up), not the occupancy the meter shows — so re-read the
-    // latest per-message snapshot from the session file once the engine has
-    // settled it. /compact turns need the same re-read on every engine.
+    // Claude's result line and OMP ACP's prompt result report the turn's
+    // summed usage (every request of the turn added up), and OMP's ACP
+    // `usage_update` only carries total `used`/`size` without the per-bucket
+    // breakdown — so re-read the latest per-message snapshot from the session
+    // file once the engine has settled it (preserving `model_context_window`
+    // via `mergeUsage`). /compact turns need the same re-read on every engine.
     const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
-    if (event.engine === "claude" || compactTurn) {
+    if (event.engine === "claude" || event.engine === "omp" || compactTurn) {
       setTimeout(() => {
         deps.refreshSessionUsage?.(key)?.catch(() => {});
       }, 400);
@@ -1989,28 +2082,36 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const state = deps.get();
+  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    );
-  if (!key) return;
+    ) ?? evictedKey;
+  if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
-    if (!cur?.settledRunIds?.includes(event.runId)) return {};
+    // Only the follow-up will be in memory. A later tab selection must
+    // still read the missing transcript, even after new messages arrive.
+    const partial = key === evictedKey && cur?.loading;
+    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          settledRunIds: cur.settledRunIds.filter((id) => id !== event.runId),
+          ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
+          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
         },
       },
     };
   });
   adoptObservedRun(event, key, deps);
 }
+
+// A background follow-up can reuse a run id, so each adoption gets its own turn.
+let nextObservedTurn = 0;
 
 /** Mark a session running off an event of a turn this client never sent: the
  *  phone watching the desktop's run, or the desktop watching the phone's.
@@ -2028,13 +2129,17 @@ function adoptObservedRun(
   const cur = deps.get().bySession[key];
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
+      ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
+      observedTurn: ++nextObservedTurn,
+      responseCheck: null,
+      turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
     });
   }
   if (!deps.get().streamingByKey[key]) {
     deps.set((s) => ({
-      streamingByKey: setStreamingFlag(s.streamingByKey, key, true),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
   }
 }
@@ -2044,8 +2149,15 @@ function adoptObservedRun(
 // Bound this history; real new turns always carry a fresh runId.
 // Exported like runRouting so tests can reset it — reusing one runId across
 // tests would otherwise leak the previous test's terminal state.
-export const settledRuns = new Map<string, "done" | "error">();
+export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
+
+function recordTerminal(runId: string, kind: "done" | "error") {
+  settledRuns.set(runId, { kind });
+  if (settledRuns.size > MAX_SETTLED_RUNS) {
+    settledRuns.delete(settledRuns.keys().next().value!);
+  }
+}
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
 export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
@@ -2085,7 +2197,8 @@ export function handleEngineEvents(
       reopenSettledRun(event, deps);
       continue;
     }
-    const settled = settledRuns.get(event.runId);
+    const terminal = settledRuns.get(event.runId);
+    const settled = terminal?.kind;
     // Plans outlive their run's terminal event: expire_parked_plans settles
     // parked approvals after done/error at teardown (either order for a
     // kill), so plan events must reach the switch even then.
@@ -2093,6 +2206,8 @@ export function handleEngineEvents(
       event.kind === "plan_draft" ||
       event.kind === "plan_review" ||
       event.kind === "plan_review_settled";
+    const isCardSettlement =
+      event.kind === "question_settled" || event.kind === "plan_review_settled";
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2100,11 +2215,10 @@ export function handleEngineEvents(
       settled &&
       !(
         event.kind === "usage" ||
-        event.kind === "plan_review_settled" ||
+        isCardSettlement ||
         (settled === "done" &&
           (event.kind === "warn" ||
             event.kind === "error" ||
-            event.kind === "question_settled" ||
             // A next_turn review can arrive after its plan turn's done.
             event.kind === "plan_draft" ||
             event.kind === "plan_review"))
@@ -2114,7 +2228,7 @@ export function handleEngineEvents(
     // A fast engine's events can land before the send returns its run id:
     // adopt the pre-registered lifecycle (and route the run) so no session,
     // runtime, or afterTurn event is dropped.
-    if (bindUnboundRun(event)) {
+    if (!settled && !isCardSettlement && bindUnboundRun(event)) {
       const lifecycle = runLifecycles.get(event.runId);
       if (lifecycle) {
         void reapOrphanedRuns(
@@ -2136,19 +2250,12 @@ export function handleEngineEvents(
       replayBufferedEngineEvents(event.runId, deps);
     }
     const state = deps.get();
-    let key = runRouting.get(event.runId) ?? Object.keys(state.bySession).find(
+    let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
       (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
       key = sessionKey(event.engine, event.sessionId, "");
-      // sessionId-only key lacks workspace; find active match
-      if (!(key in state.bySession)) {
-        const match = Object.keys(state.bySession).find(
-          (k) => k === key || k.endsWith(`/${event.sessionId}`),
-        );
-        if (match) key = match;
-      }
     }
     if (!key) {
       if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -2156,22 +2263,21 @@ export function handleEngineEvents(
       }
       continue;
     }
-    if (event.kind === "done" || event.kind === "error") {
-      settledRuns.set(event.runId, event.kind);
-      if (settledRuns.size > MAX_SETTLED_RUNS) {
-        settledRuns.delete(settledRuns.keys().next().value!);
-      }
+    if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
+    if (!settled && (event.kind === "done" || event.kind === "error")) {
+      recordTerminal(event.runId, event.kind);
       // Every turn funnels through here: drop the computer-use global
       // Esc-to-stop so a system-wide hotkey never outlives its run. Arming
       // is per computer-use send (messaging.ts); the call is idempotent.
       void ipc.computerUseSetActive?.(false)?.catch(() => {});
     }
-    if (!isPlanEvent &&
-      state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+    if (!isPlanEvent && !isCardSettlement &&
+      (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
       // A usage report trailing the terminal event carries the turn's final
       // occupancy. Re-read it from the transcript instead of patching the
       // settled state — the file can lag the event, and refreshSessionUsage
       // retries briefly for exactly that.
+      if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
         void deps.refreshSessionUsage?.(key)?.catch(() => {});
       } else if (
@@ -2194,7 +2300,7 @@ export function handleEngineEvents(
     // adopt any run still talking, let done/error settle it below. A denial
     // is excluded on purpose: the CLI has stopped to ask, and the grant
     // card's resend has to stay available while it waits.
-    if (!settled && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
+    if (!settled && !isCardSettlement && event.kind !== "done" && event.kind !== "error" && event.kind !== "permission_denied") {
       adoptObservedRun(event, key, deps);
     }
 

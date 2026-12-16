@@ -12,6 +12,14 @@ pub(crate) fn agy_home() -> PathBuf {
 
 pub struct AgyEngine;
 
+/// A resumed tab's path may itself come from an incorrect history index.
+/// Only a new, local conversation has an independent workspace choice.
+#[cfg(any(windows, test))]
+pub(super) fn creation_workspace(engine: &str, req: &SendRequest, remote: bool) -> Option<String> {
+    (engine == "agy" && !remote && req.session_id.is_none())
+        .then(|| req.workspace.to_string_lossy().into_owned())
+}
+
 /// 提取并规范化上下文窗口字段
 fn attach_context_window(mut usage: Value) -> Value {
     if usage.get("model_context_window").is_some() {
@@ -183,7 +191,11 @@ fn effort_flag<'a>(requested: Option<&'a str>, model: &str) -> Option<&'a str> {
 
 fn model_encodes_effort(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    lower.ends_with("-high") || lower.ends_with("-medium") || lower.ends_with("-low")
+    lower.ends_with("-high")
+        || lower.ends_with("-xhigh")
+        || lower.ends_with("-max")
+        || lower.ends_with("-medium")
+        || lower.ends_with("-low")
 }
 
 fn event_name(value: &Value) -> &str {
@@ -386,6 +398,19 @@ mod tests {
     }
 
     #[test]
+    fn agy_only_binds_new_local_conversations() {
+        let mut request = req(None);
+        assert_eq!(
+            creation_workspace("agy", &request, false).as_deref(),
+            Some("/tmp/ws")
+        );
+        assert_eq!(creation_workspace("agy", &request, true), None);
+        assert_eq!(creation_workspace("claude", &request, false), None);
+        request.session_id = Some("existing".into());
+        assert_eq!(creation_workspace("agy", &request, false), None);
+    }
+
+    #[test]
     fn resume_and_model_and_extra_dirs() {
         let mut request = req(Some("auto"));
         request.session_id = Some("45d30962-3fae-4b48-8de5-0ed0edf5b9cb".into());
@@ -412,6 +437,20 @@ mod tests {
         request.effort = Some("xhigh".into());
         let args = argv(&request);
         assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+    }
+
+    #[test]
+    fn effort_skipped_for_xhigh_and_max_slugs() {
+        for slug in ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-neon-max"] {
+            let mut request = req(Some("auto"));
+            request.model = Some(slug.into());
+            request.effort = Some("high".into());
+            let args = argv(&request);
+            assert!(
+                !args.contains(&"--effort".to_string()),
+                "expected no redundant --effort for {slug}, args={args:?}"
+            );
+        }
     }
 
     #[test]

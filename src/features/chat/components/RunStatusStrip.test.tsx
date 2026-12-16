@@ -249,6 +249,20 @@ describe("RunStatusStrip", () => {
     expect(deletions?.getAttribute("data-value")).toBe("2");
   });
 
+  it("does not add Git's fallback to a settled diff on an alias of the same file", async () => {
+    seed([{
+      ...msg(1, "tool", "edit", "src/a.ts"),
+      result: { details: { perFileResults: [
+        { path: "src/a.ts" }, { path: "/ws/src/a.ts", diff: "+one" },
+      ] } },
+    }], false);
+    await renderStrip();
+    const edited = pill("已编辑");
+    expect(edited.querySelector("[data-testid='run-status-edit-additions']")?.getAttribute("data-value")).toBe("1");
+    await click(edited);
+    expect(container.querySelectorAll("[data-testid='run-status-files'] li")).toHaveLength(1);
+  });
+
   it("opens panels single-open above the strip and closes on Esc", async () => {
     seed(TURN, true);
     await renderStrip();
@@ -741,5 +755,54 @@ describe("RunStatusStrip session switch", () => {
       root.render(<RunStatusStrip sessionKey="B" engine="pi" workspacePath={WS} />);
     });
     expect(container.querySelector('[data-testid="run-status-strip"]')).toBeNull();
+  });
+
+  it("keeps git refresh on TTL across tab switches and force-refreshes only when a turn settles", async () => {
+    const refresh = vi.fn(async () => {});
+    useGitStore.setState({ refresh });
+    useChatStore.setState({
+      bySession: {
+        A: {
+          messages: [msg(1, "user", "a"), msg(2, "tool", "edit_file", "/ws/src/a.ts")],
+          streaming: false,
+        } as never,
+        B: {
+          messages: [
+            msg(1, "user", "b"),
+            msg(2, "tool", "edit_file", "/ws/src/a.ts"),
+            msg(3, "tool", "edit_file", "/ws/src/b.ts"),
+          ],
+          streaming: false,
+        } as never,
+      },
+    });
+
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="A" engine="pi" workspacePath={WS} />);
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, false);
+    refresh.mockClear();
+
+    // Switching to another settled session in the same workspace with a
+    // different edited file count must not bypass the 30s TTL.
+    await act(async () => {
+      root.render(<RunStatusStrip sessionKey="B" engine="pi" workspacePath={WS} />);
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, false);
+    refresh.mockClear();
+
+    // A running turn in B settling (streaming: true -> false) force-refreshes.
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        bySession: { ...s.bySession, B: { ...s.bySession.B, streaming: true } },
+      }));
+    });
+    refresh.mockClear();
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        bySession: { ...s.bySession, B: { ...s.bySession.B, streaming: false } },
+      }));
+    });
+    expect(refresh).toHaveBeenCalledWith(WS, true);
   });
 });

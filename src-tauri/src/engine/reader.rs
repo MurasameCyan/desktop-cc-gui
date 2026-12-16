@@ -1,6 +1,7 @@
 //! Stdout reader and per-turn streaming state: the capped line reader,
 //! event dispatch core, and settle/cleanup path for engine process runs.
 
+use super::claude::ToolDenial;
 use super::codex_usage;
 use super::events::EngineEvent;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use super::registry::{kill_process_group, FollowupPrefs, ProcessRegistry};
 use super::Engine;
 use crate::event_sink;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -38,6 +40,7 @@ pub(crate) const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::fro
 /// `BufReader::lines` has no limit, so a runaway engine writing without
 /// newlines would buffer the line whole and OOM the host.
 pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const TOOL_PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Stdin payload writer: engines consuming stream-json stdin get the payload,
 /// then EOF (drop closes the pipe) — unless `keep_open`, where the handle is
 /// returned instead so control responses can follow on the same pipe.
@@ -92,22 +95,77 @@ pub(crate) fn ring_push(buf: &Arc<Mutex<String>>, text: &str) {
     }
 }
 /// Stderr capture ring: keeps the last 4KB for the error banner.
+type StderrReset = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+
 pub(crate) fn spawn_stderr_capture(stderr: ChildStderr) -> Arc<Mutex<String>> {
+    capture_stderr(stderr, None)
+}
+
+pub(crate) fn spawn_reusable_stderr_capture(
+    stderr: ChildStderr,
+) -> (Arc<Mutex<String>>, StderrReset) {
+    let (reset, requests) = tokio::sync::mpsc::channel(1);
+    (capture_stderr(stderr, Some(requests)), reset)
+}
+
+fn capture_stderr(
+    stderr: ChildStderr,
+    mut resets: Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>>,
+) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     let target = Arc::clone(&buf);
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => ring_push(&target, &line),
+            tokio::select! {
+                // Drain already-readable stderr before acknowledging the reset.
+                biased;
+                read = reader.read_until(b'\n', &mut line) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        ring_push(&target, &String::from_utf8_lossy(&line));
+                        line.clear();
+                    }
+                },
+                Some(ack) = async {
+                    match &mut resets {
+                        Some(requests) => requests.recv().await,
+                        None => None,
+                    }
+                }, if resets.is_some() => {
+                    line.clear();
+                    if let Ok(mut ring) = target.lock() {
+                        ring.clear();
+                    }
+                    let _ = ack.send(());
+                }
             }
         }
     });
     buf
 }
+
+async fn reset_process_diagnostics(ctx: &RunContext, reset: Option<&StderrReset>) -> bool {
+    if let Ok(mut ring) = ctx.stdout_plain_buf.lock() {
+        ring.clear();
+    }
+    if let Some(reset) = reset {
+        let (ack, done) = tokio::sync::oneshot::channel();
+        if reset.send(ack).await.is_ok() {
+            match tokio::time::timeout(READER_SETTLE_GRACE, done).await {
+                Ok(Ok(())) => return true,
+                Ok(Err(_)) => {} // The capture task has already exited.
+                Err(_) => return false,
+            }
+        }
+    }
+    if let Ok(mut ring) = ctx.stderr_buf.lock() {
+        ring.clear();
+    }
+    true
+}
+
 // ==================== stderr redaction ====================
 
 /// Engine stderr can echo the channel credentials from the CLI's own config files; redact credential
@@ -135,9 +193,13 @@ pub(super) fn redact_secrets(text: &str) -> String {
 pub(crate) struct TurnState {
     seq: u64,
     pub(crate) native_session_id: Option<String>,
+    #[cfg(any(windows, test))]
+    new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,
+    permission_deadlines: HashMap<String, tokio::time::Instant>,
+    resolved_denials: HashSet<String>,
     // NOTE: TurnState lives for the whole process (one run_reader per
     // spawn), so once saw_error is set every later event in this process
     // is suppressed. That is correct for the current one-process-per-turn
@@ -165,9 +227,13 @@ impl TurnState {
         Self {
             seq: 0,
             native_session_id: preassigned,
+            #[cfg(any(windows, test))]
+            new_agy_workspace: None,
             saw_done: false,
             saw_error: false,
             attempt_error: None,
+            permission_deadlines: HashMap::new(),
+            resolved_denials: HashSet::new(),
             saw_any_output: false,
             pending_terminal: None,
             exit_confirmed: false,
@@ -332,6 +398,14 @@ impl TurnCore {
         }
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
+        #[cfg(any(windows, test))]
+        if !state.saw_error && !state.saw_done {
+            if let (Some(db), Some(workspace)) = (&self.db, state.new_agy_workspace.take()) {
+                if let Err(error) = db.remember_agy_workspace(id, &workspace) {
+                    eprintln!("[agy] failed to remember launch workspace: {error}");
+                }
+            }
+        }
         if announce {
             state.push(
                 &self.sink,
@@ -343,15 +417,142 @@ impl TurnCore {
         }
     }
 
+    async fn resolve_tool_permission(
+        &self,
+        state: &mut TurnState,
+        request_id: &str,
+        verdict: Result<(), ToolDenial>,
+    ) -> Result<(), String> {
+        let entry = self
+            .registry
+            .get(&self.run_id)
+            .ok_or_else(|| "tool permission request has ended".to_string())?;
+        let pending = entry
+            .questions
+            .lock()
+            .map_err(|_| "question state is poisoned".to_string())?
+            .get(request_id)
+            .cloned()
+            .ok_or_else(|| "tool permission request is no longer pending".to_string())?;
+        let input = pending
+            .get("claudePermission")
+            .ok_or_else(|| "request is not a tool permission".to_string())?;
+        let tool_name = pending["toolName"].as_str().unwrap_or("tool");
+        let line = super::claude::tool_permission_response(
+            request_id,
+            tool_name,
+            verdict.map(|()| input),
+        );
+        self.registry
+            .write_line(&self.run_id, line.to_string())
+            .await?;
+        if let Ok(mut questions) = entry.questions.lock() {
+            questions.remove(request_id);
+        }
+        state.permission_deadlines.remove(request_id);
+        if verdict == Err(ToolDenial::User) {
+            if let Some(id) = pending["toolUseId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+            {
+                state.resolved_denials.insert(id.to_string());
+            }
+        }
+        // Only the user's own choice is a decision; automatic denials expire the card.
+        let decision = match verdict {
+            Ok(()) => Some("allow"),
+            Err(ToolDenial::User) => Some("deny"),
+            Err(_) => None,
+        };
+        if let Some(decision) = decision {
+            super::activity::observe(
+                &self.run_id,
+                &self.engine_id,
+                &EngineEvent::QuestionSettled {
+                    request_id: request_id.to_string(),
+                },
+            );
+            state.push(
+                &self.sink,
+                &self.run_id,
+                &self.engine_id,
+                "question_settled",
+                serde_json::json!({
+                    "requestId": request_id,
+                    "decision": decision,
+                }),
+            );
+        } else {
+            self.dispatch_event(
+                state,
+                EngineEvent::QuestionSettled {
+                    request_id: request_id.to_string(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settle_answered_question(&self, state: &mut TurnState, request_id: &str, answered: bool) {
+        if let Some(entry) = self.registry.get(&self.run_id) {
+            if let Ok(mut questions) = entry.questions.lock() {
+                questions.remove(request_id);
+            }
+        }
+        super::activity::observe(&self.run_id, &self.engine_id,
+            &EngineEvent::QuestionSettled { request_id: request_id.to_owned() });
+        state.push(&self.sink, &self.run_id, &self.engine_id, "question_settled",
+            serde_json::json!({
+                "requestId": request_id,
+                "status": if answered { "answered" } else { "dismissed" },
+            }));
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
+        self.dispatch(state, event, false);
+    }
+
+    fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
-        // revive a settled run. The one exception is SessionId — a done that
-        // raced the CLI's session announcement must still rekey/announce, or
-        // the conversation strands under its provisional key.
-        if (state.saw_done || state.saw_error) && !matches!(event, EngineEvent::SessionId(_)) {
+        // revive a settled run. Late identity announcements and card settlements
+        // still belong to this turn and must reach attached clients.
+        if (state.saw_done || state.saw_error)
+            && !matches!(
+                event,
+                EngineEvent::SessionId(_)
+                    | EngineEvent::QuestionSettled { .. }
+                    | EngineEvent::PlanReviewSettled { .. }
+            )
+        {
             return;
         }
+        if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_)) {
+            state.resolved_denials.clear();
+        }
+        if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_))
+            && !state.permission_deadlines.is_empty()
+        {
+            let expired = self
+                .registry
+                .get(&self.run_id)
+                .map_or_else(Vec::new, |entry| {
+                    let Ok(mut questions) = entry.questions.lock() else {
+                        return Vec::new();
+                    };
+                    state
+                        .permission_deadlines
+                        .drain()
+                        .filter_map(|(id, _)| questions.remove(&id).map(|_| id))
+                        .collect()
+                });
+            for request_id in expired {
+                self.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
+            }
+        }
+        // Side record for the run-activity panel (pulled on demand, never
+        // streamed): when the CLI last spoke and what the run is doing.
+        super::activity::observe(&self.run_id, &self.engine_id, &event);
         // The CLI's follow-up turn (after a background task) streams under a
         // run the UI already settled: tell it to reopen the run first.
         if state.awaiting_followup
@@ -391,6 +592,8 @@ impl TurnCore {
                     Value::String(text),
                 )
             }
+            // Activity-panel markers only (recorded above).
+            EngineEvent::Block { .. } | EngineEvent::ToolSettled { .. } => {}
             EngineEvent::Generation { active } => {
                 // Internal marker: never streamed, only folded into genMs.
                 if active {
@@ -430,9 +633,21 @@ impl TurnCore {
                     }
                 }
                 if let Some(args) = args {
+                    let mut args = args;
+                    crate::history::images::externalize_value(&mut args);
                     payload["args"] = args;
                 }
                 if let Some(result) = result {
+                    // A live tool result can carry the same inline screenshots
+                    // as the transcript (Claude `tool_result` content, pi
+                    // details). The event crosses the same IPC / WebSocket
+                    // boundary as a history page, so the bytes must not ride
+                    // along here either; `load_session_image` resolves the
+                    // reference. `text` is deliberately untouched: assistant
+                    // Markdown may legitimately contain a data URL and is not
+                    // resolved through the image store.
+                    let mut result = result;
+                    crate::history::images::externalize_value(&mut result);
                     payload["result"] = result;
                 }
                 // The engine's own call id, when it reported one: the
@@ -541,6 +756,12 @@ impl TurnCore {
                 message,
                 tool_use_id,
             } => {
+                if tool_use_id
+                    .as_ref()
+                    .is_some_and(|id| state.resolved_denials.contains(id))
+                {
+                    return;
+                }
                 // Not terminal either: the CLI works around the denial and
                 // the turn continues — the UI offers the grant alongside.
                 state.gen_end();
@@ -572,6 +793,8 @@ impl TurnCore {
                             serde_json::json!({
                                 "codebuddyQuestion": { "input": input, "toolUseId": tool_use_id },
                             })
+                        } else if self.engine_id == "claude" {
+                            serde_json::json!({ "claudeQuestion": input })
                         } else {
                             input.clone()
                         };
@@ -695,6 +918,7 @@ impl TurnCore {
                 self.dispatch_event(state, event);
             }
             EngineEvent::QuestionSettled { request_id } => {
+                state.permission_deadlines.remove(&request_id);
                 if let Some(entry) = self.registry.get(&self.run_id) {
                     if let Ok(mut questions) = entry.questions.lock() {
                         questions.remove(&request_id);
@@ -708,30 +932,65 @@ impl TurnCore {
                     serde_json::json!({ "requestId": request_id }),
                 );
             }
-            EngineEvent::ControlPermissionDeny {
+            EngineEvent::ControlPermission {
                 request_id,
                 tool_name,
+                tool_use_id,
+                input,
             } => {
-                // No approval UI in this client: deny in place so the CLI is
-                // not left parked until its deadline. Net behavior matches
-                // the pre-control-protocol headless run (ask -> denial, the
-                // model works around it). Best effort: if the pipe is gone
-                // the CLI is already dead and its own deadline settles.
+                if self.engine_id == "claude"
+                    && self.sink.is_chat()
+                    && !state.awaiting_followup
+                    && tool_name != "ExitPlanMode"
+                    && !tool_name.trim().is_empty()
+                    && input.is_object()
+                {
+                    if let Some(entry) = self.registry.get(&self.run_id) {
+                        if let Ok(mut questions) = entry.questions.lock() {
+                            if questions.contains_key(&request_id) {
+                                return;
+                            }
+                            questions.insert(
+                                request_id.clone(),
+                                serde_json::json!({
+                                    "claudePermission": input,
+                                    "toolName": tool_name,
+                                    "toolUseId": tool_use_id,
+                                }),
+                            );
+                            drop(questions);
+                            state.permission_deadlines.insert(
+                                request_id.clone(),
+                                tokio::time::Instant::now() + TOOL_PERMISSION_TIMEOUT,
+                            );
+                            state.gen_end();
+                            super::activity::tool_permission_requested(
+                                &self.run_id,
+                                &self.engine_id,
+                                &request_id,
+                            );
+                            state.push(
+                                &self.sink,
+                                &self.run_id,
+                                &self.engine_id,
+                                "question",
+                                serde_json::json!({
+                                    "requestId": request_id,
+                                    "toolUseId": tool_use_id,
+                                    "permission": { "toolName": tool_name, "input": input },
+                                }),
+                            );
+                            return;
+                        }
+                    }
+                }
                 let registry = Arc::clone(&self.registry);
                 let run_id = self.run_id.clone();
-                let line = serde_json::json!({
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": request_id,
-                        "response": {
-                            "behavior": "deny",
-                            "message": format!(
-                                "This client cannot show tool-permission prompts; the {tool_name} call was denied. Work around it, or tell the user what you would have run so they can approve it another way."
-                            ),
-                        },
-                    },
-                })
+                let line = super::claude::tool_permission_response(
+                    &request_id,
+                    &tool_name,
+                    Err(ToolDenial::Unshown),
+                )
                 .to_string();
                 tokio::spawn(async move {
                     let _ = registry.write_line(&run_id, line).await;
@@ -833,6 +1092,11 @@ impl TurnCore {
                     tools,
                 );
             }
+            EngineEvent::SlashCommands(commands) => {
+                // Not a chat event: the `/` picker's catalog merges this
+                // workspace-scoped snapshot on its next fetch.
+                crate::slash_commands::record_advertised(&self.run_id, commands);
+            }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
             }
@@ -864,7 +1128,9 @@ impl TurnCore {
                     crate::mcp::mark_run_ended(&self.run_id);
                     // The turn is over: EOF the interactive stdin so the CLI
                     // exits instead of waiting for a next message forever.
-                    self.registry.close_stdin(&self.run_id);
+                    if !keep_stdin {
+                        self.registry.close_stdin(&self.run_id);
+                    }
                 }
                 state.push_with_gen_ms(
                     &self.sink,
@@ -908,6 +1174,12 @@ pub(crate) struct RunContext {
 impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
+        super::activity::end(&self.core.run_id);
+        if self.core.engine_id == "claude" && self.core.sink.is_chat() {
+            if let Ok(mut senders) = self.core.registry.5.lock() {
+                senders.remove(&self.core.run_id);
+            }
+        }
         cleanup_staged_files(&self.cleanup_files);
         if let Some(restore) = &self.mcp_restore {
             restore.restore();
@@ -923,6 +1195,10 @@ impl Drop for RunContext {
         self.core
             .registry
             .remove_run_if_pid(&self.core.run_id, self.pid);
+        if self.core.engine_id == "codebuddy" {
+            self.core.registry.4.lock().unwrap_or_else(|e| e.into_inner())
+                .retain(|_, idle| idle.entry.run_id != self.core.run_id || idle.entry.pid != self.pid);
+        }
     }
 }
 impl RunContext {
@@ -953,6 +1229,7 @@ impl VirtualRunGuard {
 
 impl Drop for VirtualRunGuard {
     fn drop(&mut self) {
+        super::activity::end(&self.run_id);
         self.registry
             .remove_run_if_pid(&self.run_id, self.virtual_pid);
     }
@@ -1063,9 +1340,69 @@ fn selection_payload(model: Option<String>, effort: Option<String>) -> Value {
     }
     Value::Object(out)
 }
-/// Read NDJSON stdout until EOF, dispatch events, then settle the turn:
-/// registry cleanup, temp-file cleanup, and the terminal done/error event.
-pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
+type ParkedCodeBuddy = (
+    super::registry::ChildEntry,
+    tokio::sync::oneshot::Receiver<super::codebuddy::ResumeTurn>,
+    tokio::sync::watch::Sender<()>,
+);
+
+fn park_codebuddy(
+    ctx: &RunContext,
+    session_id: &str,
+    signature: [u8; 32],
+) -> Option<ParkedCodeBuddy> {
+    let registry = &ctx.core.registry;
+    let mut runs = registry.0.lock().ok()?;
+    let entry = runs.get(&ctx.core.run_id)?.clone();
+    if entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+        || !entry.questions.lock().ok()?.is_empty()
+        || !entry.plans.lock().ok()?.is_empty()
+        || runs
+            .get(session_id)
+            .is_some_and(|run| run.run_id != entry.run_id)
+    {
+        return None;
+    }
+    let mut idle = registry.4.lock().ok()?;
+    if idle.contains_key(session_id) {
+        return None;
+    }
+    let (resume, next) = tokio::sync::oneshot::channel();
+    let (exited, exit) = tokio::sync::watch::channel(());
+    super::codebuddy::make_room_for_idle(&mut idle);
+    idle.insert(
+        session_id.to_string(),
+        super::codebuddy::IdleProcess {
+            entry: entry.clone(),
+            signature,
+            resume: Some(resume),
+            exited: exit,
+            parked_at: std::time::Instant::now(),
+        },
+    );
+    runs.retain(|_, run| run.run_id != entry.run_id);
+    Some((entry, next, exited))
+}
+
+/// None means no bytes were written and a fresh process may safely retry.
+async fn write_codebuddy_prompt(entry: &super::registry::ChildEntry, payload: String) -> Option<bool> {
+    let mut guard = entry.stdin.as_ref()?.lock().await;
+    let stdin = guard.as_mut()?;
+    let mut frame = payload.into_bytes();
+    frame.push(b'\n');
+    let deadline = tokio::time::Instant::now() + READER_SETTLE_GRACE;
+    let written = tokio::time::timeout_at(deadline, stdin.write(&frame)).await.ok()?.ok()?;
+    if written == 0 {
+        return None;
+    }
+    Some(matches!(
+        tokio::time::timeout_at(deadline, stdin.write_all(&frame[written..])).await,
+        Ok(Ok(()))
+    ))
+}
+
+fn begin_process_turn(ctx: &RunContext) -> TurnState {
+    super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = TurnState::new(ctx.preassigned_session_id.clone());
     // The launch selection is one `launch` event, not `model`/`effort`
     // reports: the response check compares it against what the stream later
@@ -1081,6 +1418,32 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
             },
         );
     }
+    state
+}
+
+/// Read NDJSON stdout until EOF, dispatch events, then settle the turn:
+/// registry cleanup, temp-file cleanup, and the terminal done/error event.
+#[cfg(test)]
+pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
+    run_process_reader(
+        stdout,
+        ctx,
+        None,
+        None,
+        #[cfg(windows)]
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn run_process_reader(
+    stdout: ChildStdout,
+    mut ctx: RunContext,
+    signature: Option<([u8; 32], String)>,
+    stderr_reset: Option<StderrReset>,
+    #[cfg(windows)] new_agy_workspace: Option<String>,
+) {
+    let (signature, workspace) = signature.unzip();
     // codex reports usage into its own session log instead of the stdout
     // stream (the stream only carries it with `turn.completed`), so a long
     // turn would otherwise show nothing until it ended. Poll that log
@@ -1122,9 +1485,48 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         });
     }
     let mut child_exited = false;
-    loop {
+    let mut idle_exit = None;
+    let mut state = begin_process_turn(&ctx);
+    #[cfg(windows)]
+    {
+        state.new_agy_workspace = new_agy_workspace;
+    }
+    let mut decisions = if ctx.core.engine_id == "claude" && ctx.core.sink.is_chat() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        if let Ok(mut senders) = ctx.core.registry.5.lock() {
+            senders.insert(ctx.core.run_id.clone(), sender);
+        }
+        Some(receiver)
+    } else {
+        None
+    };
+    'read: loop {
+        let deadline = state
+            .permission_deadlines
+            .iter()
+            .min_by_key(|(_, deadline)| **deadline)
+            .map(|(id, deadline)| (id.clone(), *deadline));
         let read = tokio::select! {
             line = read_line_capped(&mut reader, &mut line_buf) => line,
+            Some(decision) = async { decisions.as_mut()?.recv().await }, if !child_exited => {
+                let verdict = if decision.allow { Ok(()) } else { Err(ToolDenial::User) };
+                let result = ctx.core.resolve_tool_permission(
+                    &mut state, &decision.request_id, verdict,
+                ).await;
+                let _ = decision.reply.send(result);
+                continue;
+            }
+            Some(request_id) = async {
+                let (id, deadline) = deadline?;
+                tokio::time::sleep_until(deadline).await;
+                Some(id)
+            }, if !child_exited => {
+                if let Err(error) = ctx.core.resolve_tool_permission(&mut state, &request_id, Err(ToolDenial::Timeout)).await {
+                    ctx.dispatch_event(&mut state, EngineEvent::Error(error));
+                    break;
+                }
+                continue;
+            },
             _ = &mut exit_rx, if !child_exited => {
                 child_exited = true;
                 continue;
@@ -1174,6 +1576,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
             continue;
         }
         state.saw_any_output = true;
+        super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
         if serde_json::from_str::<Value>(trimmed).is_err() {
             // Every engine protocol here is NDJSON: a non-JSON line is
             // off-protocol diagnostics (clap usage errors, shell wrapper
@@ -1204,7 +1607,107 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
                     }
                 }
             }
-            ctx.dispatch_event(&mut state, event);
+            // A parked Claude turn keeps stdin alive for its background tasks.
+            // Finish their pending callbacks before publishing the visible Done.
+            if matches!(event, EngineEvent::Done { .. })
+                && !child_exited
+                && state.pending_background_tasks > 0
+                && ctx.core.followup.is_some()
+            {
+                while let Some(request_id) = state.permission_deadlines.keys().next().cloned() {
+                    if let Err(error) = ctx
+                        .core
+                        .resolve_tool_permission(&mut state, &request_id, Err(ToolDenial::Unshown))
+                        .await
+                    {
+                        ctx.dispatch_event(&mut state, EngineEvent::Error(error));
+                        break 'read;
+                    }
+                }
+            }
+            let idle = match (&event, signature) {
+                (EngineEvent::Done { session_id, .. }, Some(signature))
+                    if !child_exited
+                        && !state.saw_done
+                        && !state.saw_error
+                        && state.pending_background_tasks == 0 =>
+                {
+                    session_id
+                        .as_ref()
+                        .or(state.native_session_id.as_ref())
+                        .and_then(|id| park_codebuddy(&ctx, id, signature))
+                }
+                _ => None,
+            };
+            ctx.core.dispatch(&mut state, event, idle.is_some());
+            let Some((entry, mut resume, exited)) = idle else {
+                continue;
+            };
+            idle_exit = Some(exited);
+            let deadline = tokio::time::sleep(super::codebuddy::IDLE_TIMEOUT);
+            tokio::pin!(deadline);
+            let next = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut deadline => break None,
+                    _ = &mut exit_rx, if !child_exited => {
+                        child_exited = true;
+                        break None;
+                    }
+                    next = &mut resume => break next.ok(),
+                    line = read_line_capped(&mut reader, &mut line_buf) => {
+                        if !matches!(line, Ok(LineRead::Line(_))) {
+                            break None;
+                        }
+                    }
+                }
+            };
+            if let Some(next) = next {
+                if !next.killed.load(std::sync::atomic::Ordering::SeqCst)
+                    && reset_process_diagnostics(&ctx, stderr_reset.as_ref()).await
+                    && !next.killed.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    if let Some(complete) = write_codebuddy_prompt(&entry, next.payload).await {
+                        if ctx.core.registry.activate_codebuddy(&next.run_id, &next.session_id, &entry) {
+                            idle_exit = None;
+                            super::activity::end(&ctx.core.run_id);
+                            ctx.core.run_id = next.run_id;
+                            ctx.killed = next.killed;
+                            ctx.preassigned_session_id = Some(next.session_id);
+                            ctx.comparison_model = next.comparison_model;
+                            if let Some(handle) = entry.reader_abort.get() {
+                                let _ = next.reader_abort.set(handle.clone());
+                            }
+                            if let Some(workspace) = workspace.as_deref() {
+                                crate::mcp::register_run(&ctx.core.run_id, workspace);
+                            }
+                            let _ = next.accept.send(());
+                            state = begin_process_turn(&ctx);
+                            if complete && !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                                continue 'read;
+                            }
+                            crate::mcp::mark_run_ended(&ctx.core.run_id);
+                        }
+                    }
+                }
+            }
+            if let Some(stdin) = entry.stdin {
+                stdin.lock().await.take();
+            }
+            if !child_exited {
+                let pid = ctx.pid;
+                #[cfg(unix)]
+                if pid != 0 {
+                    kill_process_group(pid);
+                }
+                #[cfg(windows)]
+                if let Some(job) = ctx._tree_guard.take() {
+                    drop(job);
+                } else if pid != 0 {
+                    let _ = tokio::task::spawn_blocking(move || kill_process_group(pid)).await;
+                }
+            }
+            break 'read;
         }
     }
 
@@ -1231,6 +1734,13 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
     if ctx.pid != 0 {
         kill_process_group(ctx.pid);
     }
+    // The parked turn already emitted Done and released its active registry
+    // entries. Drop cleans staged files and the idle entry without emitting events.
+    if idle_exit.is_some() {
+        drop(ctx);
+        return;
+    }
+
     for path in &ctx.cleanup_files {
         let _ = std::fs::remove_file(path);
     }
@@ -1349,6 +1859,8 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         state.confirm_exit(&ctx.core);
     }
     ctx.core.sink.flush();
+    drop(ctx);
+    drop(idle_exit);
 }
 #[cfg(test)]
 mod staging_tests {
@@ -1440,6 +1952,72 @@ mod staging_tests {
     struct Noop;
     impl event_sink::Emit for Noop {
         fn emit_json(&self, _: &str, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn agy_session_id_records_launch_workspace_before_first_scan() {
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&dir.join("app.db")).unwrap());
+        let project = r"D:\Projects\demo";
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id,path,name) VALUES('demo',?1,'demo')",
+                [project],
+            )
+            .unwrap();
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(Arc::new(Noop)),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "agy".into(),
+            run_id: "agy-launch-workspace".into(),
+            db: Some(Arc::clone(&db)),
+            followup: None,
+        };
+        // A resumed tab may have inherited the wrong workspace from an old index.
+        // Even a failed --conversation request can emit the native id.
+        crate::mcp::register_run(&core.run_id, project);
+        let mut resumed = TurnState::new(None);
+        let mut events = Vec::new();
+        crate::engine::agy::AgyEngine.parse_line(
+            r#"{"event":"result","result":{"conversation_id":"old","status":"FAILED"}}"#,
+            &mut events,
+        );
+        for event in events {
+            core.dispatch_event(&mut resumed, event);
+        }
+        assert!(resumed.saw_error);
+        assert_eq!(resumed.native_session_id.as_deref(), Some("old"));
+        core.dispatch_event(&mut resumed, EngineEvent::SessionId("late".into()));
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "resuming must not establish a creation workspace");
+        let mut created = TurnState::new(None);
+        created.new_agy_workspace = Some(project.into());
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        core.dispatch_event(&mut created, EngineEvent::SessionId("session".into()));
+        let owner: String = db
+            .read()
+            .query_row(
+                "SELECT workspace_path FROM session_workspaces WHERE engine='agy' AND session_id='session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, project);
+        db.0.lock()
+            .execute("DELETE FROM workspaces WHERE id='demo'", [])
+            .unwrap();
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(core);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1628,6 +2206,42 @@ mod terminal_event_tests {
     }
 
     #[tokio::test]
+    async fn settled_cards_are_emitted_after_a_terminal_error() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "card-settlement-after-error".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Question {
+                request_id: "question".into(),
+                tool_use_id: None,
+                input: serde_json::json!({"questions": [{"question": "Continue?"}]}),
+            },
+        );
+        core.dispatch_event(&mut state, EngineEvent::Error("stream failed".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::QuestionSettled {
+                request_id: "question".into(),
+            },
+        );
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, ["question", "error", "question_settled"]);
+    }
+
+    #[tokio::test]
     async fn plugin_pi_and_codex_terminals_wait_for_confirmed_exit() {
         for engine in ["pi", "codex"] {
             for fail in [false, true] {
@@ -1723,6 +2337,47 @@ mod terminal_event_tests {
         assert_eq!(usages.len(), 2, "both usage reports carry genMs");
         assert!(usages[0] >= 200, "explicit window ignored the tool row: {usages:?}");
         assert!(usages[1] < 200, "implicit window closed at the tool row: {usages:?}");
+    }
+
+    #[tokio::test]
+    async fn live_tool_result_images_leave_as_store_references() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(),
+            run_id: "image-payload-test".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(None);
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Message {
+                role: "tool".into(),
+                text: "screenshot".into(),
+                path: None,
+                todos: None,
+                args: None,
+                result: Some(serde_json::json!([
+                    {"type": "text", "text": "ready"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "aGk="
+                    }}
+                ])),
+                patch: true,
+                tool_call_id: Some("tool-1".into()),
+            },
+        );
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        let message = events
+            .iter()
+            .find(|event| event["kind"] == "message")
+            .expect("tool event");
+        let rendered = message.to_string();
+        assert!(!rendered.contains("\"data\":\"aGk=\""), "base64 leaked: {rendered}");
+        assert!(rendered.contains("ccgui-image:"), "{rendered}");
     }
 
     #[tokio::test]

@@ -1,7 +1,8 @@
-import { act } from "react";
+import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import { copyText } from "@/lib/clipboard";
 import type { AiChatRepo } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ipc, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { useBrowserStore } from "@/features/browser/store";
@@ -12,9 +13,12 @@ import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useChatStore } from "./store";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
+import { EMPTY_SESSION } from "./store/stream";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
 // 命名空间导入：vi.mocked 必须走属性访问，命名导入会抛错。
 import * as platform from "@/lib/platform";
+
+vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
@@ -105,6 +109,8 @@ describe("useChatSidebar repo mapping", () => {
       archivedWorkspaces: [],
       retryingByKey: {},
       streamingByKey: {},
+      bySession: {},
+      unseen: {},
     });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -126,6 +132,74 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]?.threadLimit).toBe(7);
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
+  });
+
+  it("隐藏只有初始化记录的会话，收到首条消息后按完整 ID 恢复，不改动索引", async () => {
+    const empty = { ...SESSION, sessionId: "01a2682f-f99d", title: "", messageCount: 0 };
+    const other = { ...empty, sessionId: "01a2682f-ce41", title: "  " };
+    const sessions = [empty, other, SESSION];
+    await act(async () => useChatStore.setState({ sessions }));
+    expect(captured[0].threads.map((thread) => thread.id)).toEqual(["codex/s-1"]);
+    expect(useChatStore.getState().sessions).toBe(sessions);
+
+    await act(async () => useChatStore.setState({
+      sessions: [empty, { ...other, messageCount: 1, updatedAt: 2 }],
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: "codex/01a2682f-ce41", label: "未命名会话" }]);
+    await act(async () => useChatStore.setState({
+      sessions: [{ ...empty, messageCount: 1, title: "第一条消息" }, { ...other, messageCount: 1, customTitle: "手动命名" }],
+    }));
+    expect(captured[0].threads.map((thread) => thread.label)).toEqual(["第一条消息", "手动命名"]);
+  });
+
+  it("索引计数为零时保留远程会话、置顶项、命名分支和有预览的会话", async () => {
+    const empty = { ...SESSION, messageCount: 0, title: "" };
+    await act(async () => useChatStore.setState({
+      sessions: [
+        { ...empty, sessionId: "r", remote: true },
+        { ...empty, sessionId: "pin", pinned: true },
+        { ...empty, sessionId: "branch", customTitle: "开发 (fork #1)" },
+        { ...empty, sessionId: "reply", preview: "已有回复" },
+      ],
+    }));
+    expect(captured[0].threads).toMatchObject([
+      { id: "codex/pin", label: "未命名会话" },
+      { id: "codex/r", label: "未命名会话" },
+      { id: "codex/branch", label: "开发 (fork #1)" },
+      { id: "codex/reply", label: "未命名会话" },
+    ]);
+  });
+
+  it("首轮发送、结束和重扫交错时，内存里已有消息的会话不消失", async () => {
+    const empty = { ...SESSION, messageCount: 0, title: "" };
+    const key = "codex/s-1";
+    await act(async () => useChatStore.setState({
+      sessions: [empty], streamingByKey: { [key]: true },
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, streaming: true }]);
+    await act(async () => useChatStore.setState({
+      streamingByKey: {},
+      bySession: { [key]: { ...EMPTY_SESSION, messages: [{ seq: 1, role: "user", text: "你好", ts: null }] } },
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, streaming: false }]);
+    await act(async () => useChatStore.setState({
+      sessions: [SESSION], bySession: {},
+    }));
+    expect(captured[0].threads).toMatchObject([{ id: key, label: SESSION.title }]);
+  });
+
+  it("无标题会话随语言切换，真实标题即使恰好与 ID 前缀相同也保留", async () => {
+    const original = i18n.language;
+    const named = { ...SESSION, sessionId: "01a2682f-f99d", title: "01a2682f" };
+    await act(async () => useChatStore.setState({ sessions: [named, { ...SESSION, title: " " }] }));
+    try {
+      for (const [language, fallback] of [["zh", "未命名会话"], ["en", "Untitled session"], ["ko", "제목 없는 대화"]]) {
+        await act(async () => { await i18n.changeLanguage(language); });
+        expect(captured[0].threads.map((thread) => thread.label)).toEqual([named.title, fallback]);
+      }
+    } finally {
+      await act(async () => { await i18n.changeLanguage(original); });
+    }
   });
 
   it("只在所属分组内把置顶工作区排在普通工作区前", async () => {
@@ -203,7 +277,11 @@ describe("useChatSidebar repo mapping", () => {
     await act(async () => {
       useChatStore.setState({
         workspaces: [WS, WT],
-        sessions: [SESSION, { ...SESSION, sessionId: "s-wt", workspacePath: WT.path }],
+        sessions: [
+          SESSION,
+          { ...SESSION, sessionId: "s-wt", workspacePath: WT.path },
+          { ...SESSION, sessionId: "empty-wt", workspacePath: WT.path, title: "", messageCount: 0 },
+        ],
       });
     });
     // 顶层只剩父行；子行连同自己的会话挂进 worktrees。
@@ -594,14 +672,18 @@ describe("首启草稿迁移", () => {
   });
 });
 
-describe("会话右键：复制文件路径 / 打开文件路径", () => {
+describe("会话右键：终端续接与文件定位", () => {
+  const CLAUDE: SessionMeta = { ...SESSION, engine: "claude", sessionId: "12345678-abcd-4000-9000-123456789abc" };
+  const UNSAFE: SessionMeta = { ...CLAUDE, sessionId: CLAUDE.sessionId + "\n" };
+  const CODEX_UUID: SessionMeta = { ...SESSION, sessionId: "019a0000-0000-7000-8000-000000000001" };
   const OPENCODE: SessionMeta = { ...SESSION, engine: "opencode", sessionId: "ses_1", filePath: "/data/opencode.db\u001fses_1" };
   const REMOTE: SessionMeta = { ...SESSION, sessionId: "r-1", remote: true, remotePath: "/home/u/.codex/r-1.jsonl" };
   let handle: ReturnType<typeof useChatSidebar>;
 
   function MapHarness() {
+    const sessions = [SESSION, OPENCODE, REMOTE, CLAUDE, UNSAFE, CODEX_UUID];
     handle = useChatSidebar({
-      sessionById: new Map([["codex/s-1", SESSION], ["opencode/ses_1", OPENCODE], ["codex/r-1", REMOTE]]),
+      sessionById: new Map(sessions.map((session) => [`${session.engine}/${session.sessionId}`, session])),
       threadStreaming: [],
       threadRetrying: [],
       collapseSidebarOnMobile: () => {},
@@ -625,6 +707,22 @@ describe("会话右键：复制文件路径 / 打开文件路径", () => {
     container.remove();
   });
 
+  it("复制原生 UUID 的续接命令并反馈失败，拒绝其他引擎和非法 ID", async () => {
+    vi.mocked(copyText).mockClear().mockResolvedValueOnce(false);
+    await act(async () => handle.handleThreadAction(`codex/${CODEX_UUID.sessionId}`, "copyClaudeResume"));
+    await act(async () => handle.handleThreadAction(`claude/${UNSAFE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).not.toHaveBeenCalled();
+
+    await act(async () => handle.handleThreadAction(`claude/${CLAUDE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).toHaveBeenCalledExactlyOnceWith(`claude --resume ${CLAUDE.sessionId}`);
+    expect(useChatStore.getState().actionError).toBe(i18n.t("chat.copyClaudeResumeFailed"));
+
+    await act(async () => useChatStore.setState({ actionError: null }));
+    await act(async () => handle.handleThreadAction(`claude/${CLAUDE.sessionId}`, "copyClaudeResume"));
+    expect(copyText).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().actionError).toBeNull();
+  });
+
   it("本地给原文件路径，OpenCode 数据库会话给真实 db 文件，远端给环境内路径", () => {
     expect(sessionFileLocation(SESSION)).toBe("/local/s-1.jsonl");
     expect(sessionFileLocation(OPENCODE)).toBe("/data/opencode.db");
@@ -644,5 +742,54 @@ describe("会话右键：复制文件路径 / 打开文件路径", () => {
     await act(async () => handle.handleThreadAction("codex/r-1", "reveal"));
     expect(ipc.revealInFileManager).not.toHaveBeenCalled();
     expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+});
+
+describe("useChatSidebar memo stability on tab switches", () => {
+  it("keeps repos reference stable when opening or switching non-draft session tabs", async () => {
+    const reposSeen: AiChatRepo[][] = [];
+    function StabilityHarness() {
+      const streaming = useChatStore((s) => s.streamingByKey["codex/s-1"] === true);
+      const retrying = useChatStore((s) => s.retryingByKey["codex/s-1"] === true);
+      const threadStreaming = useMemo(() => [streaming], [streaming]);
+      const threadRetrying = useMemo(() => [retrying], [retrying]);
+      const { repos } = useChatSidebar({
+        sessionById: new Map(),
+        threadStreaming,
+        threadRetrying,
+        collapseSidebarOnMobile: () => {},
+        composerInputRef: { current: null },
+        setDialog: () => {},
+      });
+      reposSeen.push(repos);
+      return null;
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const r = createRoot(host);
+    useChatStore.setState({
+      workspaces: [WS],
+      sessions: [SESSION],
+      openTabs: [{ engine: "codex", sessionId: "s-1", workspacePath: "/ws/a" }],
+      active: { engine: "codex", sessionId: "s-1", workspacePath: "/ws/a" },
+    });
+    try {
+      await act(async () => r.render(<StabilityHarness />));
+      const initial = reposSeen.at(-1);
+      await act(async () => {
+        useChatStore.setState({
+          openTabs: [
+            { engine: "codex", sessionId: "s-1", workspacePath: "/ws/a" },
+            { engine: "codex", sessionId: "s-2", workspacePath: "/ws/a" },
+          ],
+          active: { engine: "codex", sessionId: "s-2", workspacePath: "/ws/a" },
+        });
+      });
+      expect(reposSeen.at(-1)).toBe(initial);
+    } finally {
+      await act(async () => r.unmount());
+      host.remove();
+    }
   });
 });

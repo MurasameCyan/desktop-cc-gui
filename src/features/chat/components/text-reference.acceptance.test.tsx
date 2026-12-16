@@ -28,6 +28,7 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     ...transport,
     listWorkspaces: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
@@ -238,6 +239,9 @@ describe("#1521 text reference acceptance", () => {
       await act(async () => button(HEADER)!.click());
     }
     expect(editor().state.doc.toString()).toBe(currentText);
+    expect(transport.readFile).toHaveBeenCalledOnce();
+    expect(transport.readFile.mock.calls[0][0]).toBe(FILE);
+    expect(transport.readFile.mock.calls[0][1]).toBeUndefined();
     expect(useFilesStore.getState().activeFilePath).toBe(FILE);
     expect(selectedText()).toBe(scenario === "shortened" ? "only remaining line" : "new two\nnew three");
     expect(container.textContent).toContain(">     unsaved");

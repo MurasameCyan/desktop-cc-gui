@@ -1,5 +1,6 @@
 import type { NormalizedRuntimeEvent } from "@ccgui/plugin-sdk";
 import type { EngineEventPayload } from "@/lib/events";
+import { collectFileChangePaths, resolveEditedFiles, type EditedFile } from "./edit-results";
 
 /**
  * Terminal facts resolved by the engine lifecycle, outside the event payload.
@@ -26,6 +27,7 @@ interface ToolMessageData {
   args?: unknown;
   result?: unknown;
   toolCallId?: unknown;
+  partialResult?: unknown;
 }
 
 interface ToolMessage {
@@ -53,11 +55,14 @@ const MUTATING_TOOLS: Record<string, true> = {
   write_file: true,
 };
 
-/** Arg keys a mutating tool uses to name its target path, in priority order. */
-const PATH_ARGS = ["path", "file_path", "filePath"] as const;
-
 /** Arg keys an engine uses to carry the shell command text. */
 const COMMAND_ARGS = ["command"] as const;
+
+/** 展示用改动预览的上限：file-changed 会广播给所有插件，不能把整份
+ *  大文件塞进事件（工具结果本身另有 64KB 上限）。 */
+const MAX_FILE_CHANGE_PREVIEW_CHARS = 8 * 1024;
+/** 参数与结果分两条消息到达时，按 toolCallId 暂存的预览条数上限。 */
+const MAX_PENDING_FILE_CHANGES = 256;
 
 interface PendingCommand {
   runId: string;
@@ -65,6 +70,12 @@ interface PendingCommand {
   cwd: string;
   startedAt: string;
   ambiguous: boolean;
+}
+
+interface PendingFileChange {
+  runId: string;
+  paths: string[];
+  preview: string | null;
 }
 
 interface NormalizedBase {
@@ -80,6 +91,7 @@ interface NormalizedBase {
 
 const MAX_PENDING_COMMANDS = 1_024;
 const pendingCommands = new Map<string, PendingCommand>();
+const pendingFileChanges = new Map<string, PendingFileChange>();
 
 /**
  * Conservatively projects an engine event into the public plugin event model.
@@ -88,9 +100,10 @@ const pendingCommands = new Map<string, PendingCommand>();
 export function normalizeEngineEvent(
   event: EngineEventPayload,
   context: RuntimeEventNormalizationContext,
-): NormalizedRuntimeEvent | null {
+): NormalizedRuntimeEvent | NormalizedRuntimeEvent[] | null {
   if (event.kind === "done" || event.kind === "error") {
     clearPendingCommands(event.runId);
+    clearPendingFileChanges(event.runId);
   }
   const base = normalizedBase(event, context);
   if (!base) return null;
@@ -122,21 +135,39 @@ export function normalizeEngineEvent(
     const args = data.args;
     const toolName = toolNameFromLabel(label).toLowerCase();
 
+    // 参数与结果常分两条 message 到达（先 call，后 result）。结果行往往
+    // 只有 toolCallId，路径与预览都要在 call 行按 id 暂存（OMP 的 hashline
+    // edit 把路径写在 `input` 的 `[path#tag]` 头里）。
+    if (Object.hasOwn(MUTATING_TOOLS, toolName) && !data.hasResult && data.toolCallId !== null) {
+      const paths = collectFileChangePaths(args);
+      const preview = fileChangePreview(args);
+      if (paths.length > 0 || preview !== null) {
+        rememberPendingFileChange(event.runId, data.toolCallId, paths, preview);
+      }
+    }
+
     // A mutating tool call may report its path in the call args, while OMP's
-    // edit tool reports the authoritative path only in result.details.path.
-    // Either shape is structured host data; neither asserts write success.
+    // edit tool reports the authoritative path(s) in result.details.path or
+    // result.details.perFileResults[]. A failed call can report confirmed
+    // partial writes but must never fall back to paths from the request.
     if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
-      const path =
-        (args ? firstString(args, PATH_ARGS) : null) ??
-        resultDetailsPath(data.result);
-      if (path !== null) {
+      const pending =
+        data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
+      const files = resolveEditedFiles(data.result, context.workspacePath, args, pending?.paths);
+      const change = (file: EditedFile, index: number) => {
+        const preview = file.diff ? boundedPreview(file.diff)
+          : file.useRequest ? (args && fileChangePreview(args)) ?? pending?.preview : undefined;
         return {
           ...base,
-          kind: "file-changed",
-          path: workspaceRelative(path, context.workspacePath),
-          change: "touched",
+          ...(files.length > 1 && { eventId: `${base.eventId}:file:${index}` }),
+          kind: "file-changed" as const,
+          change: "touched" as const,
+          path: file.path,
+          ...(preview == null ? {} : { preview }),
         };
-      }
+      };
+      if (files.length === 1) return change(files[0], 0);
+      if (files.length > 1) return files.map(change);
     }
 
     // A non-blank command arg means the engine invoked this command. Calls
@@ -265,6 +296,7 @@ function asToolMessage(value: unknown): ToolMessage | null {
   const data = value as ToolMessageData;
   if (
     data.role !== "tool" ||
+    data.partialResult === true ||
     typeof data.text !== "string" ||
     !data.text.trim()
   ) {
@@ -284,12 +316,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : null;
-}
-
-/** OMP edit results report the authoritative target at result.details.path. */
-function resultDetailsPath(result: unknown): string | null {
-  const details = asRecord(asRecord(result)?.details);
-  return details ? firstString(details, PATH_ARGS) : null;
 }
 
 /** First arg whose value is a non-blank string, in declared priority order. */
@@ -373,16 +399,124 @@ function clearPendingCommands(runId: string): void {
   }
 }
 
-/** Path relative to the workspace root when it sits strictly under it (drive
- *  letters compared case-insensitively); otherwise the path as reported. */
-function workspaceRelative(path: string, workspacePath: string): string {
-  const file = path.replace(/\\/g, "/");
-  const root = workspacePath.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!root) return path;
-  const boundary = `${root}/`;
-  const prefix = file.slice(0, boundary.length);
-  const under = /^[a-zA-Z]:\//u.test(root)
-    ? prefix.toLowerCase() === boundary.toLowerCase()
-    : prefix === boundary;
-  return under ? file.slice(boundary.length) : path;
+/** 参数行携带的路径与预览按 toolCallId 暂存到结果行；结果到达后统一消费
+ *  并删除（单文件发一条，多文件按文件拆成多条 `file-changed`）。 */
+function fileChangeIdentity(runId: string, toolCallId: string): string {
+  return `${runId}\u0000${toolCallId}`;
+}
+
+function rememberPendingFileChange(
+  runId: string,
+  toolCallId: string,
+  paths: string[],
+  preview: string | null,
+): void {
+  pendingFileChanges.set(fileChangeIdentity(runId, toolCallId), { runId, paths, preview });
+  while (pendingFileChanges.size > MAX_PENDING_FILE_CHANGES) {
+    const oldest = pendingFileChanges.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    pendingFileChanges.delete(oldest);
+  }
+}
+
+function takePendingFileChange(runId: string, toolCallId: string): PendingFileChange | null {
+  const key = fileChangeIdentity(runId, toolCallId);
+  const pending = pendingFileChanges.get(key) ?? null;
+  pendingFileChanges.delete(key);
+  return pending;
+}
+
+function clearPendingFileChanges(runId: string): void {
+  for (const [key, pending] of pendingFileChanges) {
+    if (pending.runId === runId) pendingFileChanges.delete(key);
+  }
+}
+
+/** First arg whose value is a string (empty string counts: deleting a file's
+ *  content is a real edit and still has a displayable payload). */
+function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string") return value;
+  }
+  return null;
+}
+
+/** 按行拆分并去掉单个尾随换行（含 CRLF）造成的空串；空串不产出行。 */
+function splitDisplayLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const trimmed = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text;
+  return trimmed.length === 0 ? [] : trimmed.split(/\r?\n/);
+}
+
+function prefixLines(text: string, prefix: string): string {
+  return splitDisplayLines(text)
+    .map((line) => `${prefix}${line}`)
+    .join("\n");
+}
+
+function pairPreview(oldString: string | null, newString: string | null): string {
+  const lines: string[] = [];
+  if (oldString !== null) {
+    for (const line of splitDisplayLines(oldString)) lines.push(`-${line}`);
+  }
+  if (newString !== null) {
+    for (const line of splitDisplayLines(newString)) lines.push(`+${line}`);
+  }
+  return lines.join("\n");
+}
+
+/** Clamp by code point so a surrogate pair is never split at the cut. */
+function boundedPreview(text: string): string {
+  if (text.length <= MAX_FILE_CHANGE_PREVIEW_CHARS) return text;
+  let end = MAX_FILE_CHANGE_PREVIEW_CHARS;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+  return `${text.slice(0, end)}\n…（预览已截断）`;
+}
+
+/**
+ * 展示用改动预览（不保证是合法 patch）：优先引擎给的 patch/diff，其次
+ * patch 原文（apply_patch / OMP hashline 的 `input`），再次整份新内容，
+ * 最后 old→new 片段；MultiEdit 的 edits 依次拼接。
+ */
+function fileChangePreview(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  const patch = stringArg(args, ["patch", "diff"]);
+  if (patch !== null && patch.trim()) return boundedPreview(patch);
+
+  const rawInput = stringArg(args, ["input"]);
+  if (rawInput !== null && rawInput.trim()) return boundedPreview(rawInput);
+
+  const content = stringArg(args, ["content"]);
+  if (content !== null) {
+    const formatted = prefixLines(content, "+");
+    return formatted ? boundedPreview(formatted) : null;
+  }
+
+  const oldString = stringArg(args, ["old_string", "oldString"]);
+  const newString = stringArg(args, ["new_string", "newString"]);
+  if (oldString !== null || newString !== null) {
+    const formatted = pairPreview(oldString, newString);
+    return formatted ? boundedPreview(formatted) : null;
+  }
+
+  const edits = Array.isArray(args.edits) ? args.edits : null;
+  if (edits !== null) {
+    const chunks: string[] = [];
+    for (const edit of edits) {
+      const record = asRecord(edit);
+      if (!record) continue;
+      const oldEdit = stringArg(record, ["old_string", "oldString"]);
+      const newEdit = stringArg(record, ["new_string", "newString"]);
+      if (oldEdit === null && newEdit === null) continue;
+      const formatted = pairPreview(oldEdit, newEdit);
+      if (formatted) chunks.push(formatted);
+    }
+    if (chunks.length > 0) return boundedPreview(chunks.join("\n@@\n"));
+  }
+  return null;
 }

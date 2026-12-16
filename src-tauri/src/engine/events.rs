@@ -41,6 +41,20 @@ pub enum EngineEvent {
     /// `reader.rs` folds the spans into the next usage report's `genMs` wire
     /// field, which plugins use to compute generation speed.
     Generation { active: bool },
+    /// Activity marker (never streamed to the UI): a content block of the
+    /// model's response started (`Some(kind)`: "thinking" | "text" |
+    /// "tool_input" | "other") or stopped (`None`). Only the run-activity
+    /// panel reads it — see `engine/activity.rs`.
+    Block { kind: Option<&'static str> },
+    /// Activity marker (never streamed to the UI): a tool call ended with no
+    /// timeline result — claude's error / permission-denied `tool_result`
+    /// blocks, which the timeline leaves to the denial card or the model's
+    /// own narration. Only `engine/activity.rs` reads it, so the run-activity
+    /// panel stops listing the call as running.
+    ToolSettled {
+        name: String,
+        tool_call_id: Option<String>,
+    },
     /// Engine-reported error.
     Error(String),
     /// Non-terminal engine notice (e.g. an upstream 429 the CLI is
@@ -119,12 +133,12 @@ pub enum EngineEvent {
     /// rpc 长驻进程没有 EOF)。语义等价 EOF 收尾:有未恢复的尝试错误按
     /// Error 落定,否则 Done —— 由 dispatch 侧读 TurnState 决定。
     AgentSettled,
-    /// A control-protocol permission ask for any other tool. This client has
-    /// no approval UI, so the runner denies it in place — the same net
-    /// behavior as before the control protocol (headless cannot prompt).
-    ControlPermissionDeny {
+    /// A control-protocol permission request for a specific tool invocation.
+    ControlPermission {
         request_id: String,
         tool_name: String,
+        tool_use_id: Option<String>,
+        input: Value,
     },
     /// An MCP `elicitation` control_request (the MCP server asked the user
     /// for form input or a confirmation). This client has no elicitation
@@ -186,6 +200,12 @@ pub enum EngineEvent {
         servers: Vec<(String, Option<String>)>,
         tools: Vec<String>,
     },
+    /// Slash-command names the Claude CLI advertised in `system/init`
+    /// (`slash_commands`): built-in commands, plugin commands/skills and MCP
+    /// prompts that have no file under the roots the `/` picker scans. Not
+    /// streamed to the chat UI; the catalog merges the snapshot on its next
+    /// `list_slash_commands` call.
+    SlashCommands(Vec<String>),
     /// Number of background tasks (`run_in_background` Bash/agents) the CLI
     /// still has running. While non-zero, a `Done` is deferred: the CLI starts
     /// a follow-up turn on its own when the task finishes. Not streamed.
@@ -266,7 +286,7 @@ pub(crate) fn parse_tool_args_value(value: &Value) -> Option<Value> {
 /// Engines spell "no id" two ways: an absent field and an empty string. Both
 /// mean unpaired, and the frontend only correlates on a non-blank id, so
 /// normalize here instead of in every adapter.
-fn tool_call_identity(id: Option<&str>) -> Option<String> {
+pub(crate) fn tool_call_identity(id: Option<&str>) -> Option<String> {
     id.map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
@@ -475,6 +495,13 @@ pub(crate) fn tool_result_patch_with_id(
         args: None,
         result: result.cloned(),
         patch: true,
+        tool_call_id: tool_call_identity(tool_call_id),
+    }
+}
+/// A call that ended without a timeline result (see [`EngineEvent::ToolSettled`]).
+pub(crate) fn tool_settled(name: impl Into<String>, tool_call_id: Option<&str>) -> EngineEvent {
+    EngineEvent::ToolSettled {
+        name: name.into(),
         tool_call_id: tool_call_identity(tool_call_id),
     }
 }
