@@ -1388,18 +1388,20 @@ mod tests {
         let scratch = crate::plugins::test_support::Scratch::new();
         let profile = scratch.path("profile");
         let app_home = profile.join("portable-data");
-        let secret = app_home.join("relay-tools/.auth-fixture/default.toml");
-        let ordinary = profile.join("ordinary.txt");
+        let secret = app_home.join("relay-tools/.auth-fixture/default.png");
+        let ordinary = profile.join("ordinary.png");
         std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
-        std::fs::write(&secret, b"fake-oauth-token").unwrap();
-        std::fs::write(&ordinary, b"ordinary").unwrap();
+        std::fs::write(&secret, PNG).unwrap();
+        std::fs::write(&ordinary, PNG).unwrap();
         let alias = scratch.path("app-home-alias");
         if !crate::plugins::test_support::create_dir_link(&alias, &app_home) {
             return;
         }
+        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+        db.add_granted_root(&profile.to_string_lossy()).unwrap();
         crate::paths::with_test_app_home(&alias, || {
-            assert!(read_scoped_file_with_home(&secret, &profile).is_none());
-            assert_eq!(read_scoped_file_with_home(&ordinary, &profile).unwrap().0, b"ordinary");
+            assert!(read_scoped_file(&secret, &db).is_none());
+            assert_eq!(read_scoped_file(&ordinary, &db).unwrap().0, PNG);
         });
     }
 
