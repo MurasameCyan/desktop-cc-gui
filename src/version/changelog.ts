@@ -353,6 +353,10 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       zh: `✨ 新功能
 - **变更面板直接预览图片改动**：图片文件的 Diff 不再只显示「Binary files … differ」补丁文本，改为并排展示修改前 / 修改后两版；新增或删除的图片只显示存在的一侧，点击图片可放大查看。已暂存条目对比 HEAD 与暂存区，未暂存条目对比暂存区与工作区，单侧上限 5 MiB 并给出明确提示，工作区读取限定在仓库目录内。文本 Diff 不变，远程访问的网页端也能看到同样的预览。
 
+- **中继登录部署**：设置 → 远程访问 → 外网访问新增「登录部署」选项，沿用 API Token 部署和源码下载。首次自动准备私有 Node/Wrangler 并通过官方 OAuth 授权；按账户数量选择目标和 workers.dev 子域，覆盖现有 Worker 前要求确认。
+- **凭据与退出清理**：登录仅用于一次部署，不复用用户现有 Wrangler 凭据或系统凭据库。Windows 临时凭据目录限制为当前用户；通用文件、预览、附件和插件资源入口均拒绝访问中继工具与认证目录。退出和重启只清理可确认已失去占用的本应用目录。
+- **部署失败时保留新密钥**：上传前可取消；上传开始后即使关闭设置页也继续保存和清理。上传成功但本地保存或启用失败时仍回填新 URL/KEY 并报告错误；本地删除不代表 Cloudflare 已确认撤销，也不退出浏览器会话。
+
 🐛 修复
 - **保留 CLI 原生请求身份**（#1490）：Codex 初始化改用不覆盖请求身份的握手，不再把 User-Agent、originator 或 UA 后缀改成 CC GUI；版本、平台信息和请求头由已安装的 Codex 自己生成，对外使用 Codex CLI 自己的默认身份（codex_cli_rs，需 Codex 0.131 及以上）。共享 ACP 初始化不再传入可选的 CC GUI 客户端信息，文件访问、提问和计划审批能力声明不变。
 - **完全访问模式下技能不会改写全局 Codex 配置**：原生身份会让 Codex 把 CC GUI 视为官方客户端，从而开启「技能缺少 MCP 时自动安装」。CC GUI 启动 Codex 时关闭这项功能，在消息里点名技能（包括仓库自带的技能）不会把技能声明的 MCP 服务器不经确认写进全局 Codex 配置（config.toml），与此前行为一致。
@@ -365,6 +369,10 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
       en: `✨ Features
 - **Image changes preview as before/after images**: image files in the changes panel no longer show only the "Binary files … differ" patch text. The panel shows the previous and current versions side by side, keeps just the one side that exists for added or deleted images, and opens a lightbox on click. Staged entries compare HEAD with the index and unstaged entries compare the index with the worktree; each side is capped at 5 MiB with a clear message, and worktree reads stay inside the repository. Text diffs are unchanged, and the web client of remote access shows the same preview.
 
+- **Relay login deployment**: Settings → Remote access → Internet access adds a Login & deploy option alongside API Token deployment and source download. It prepares a private Node/Wrangler runtime and uses official browser OAuth; account and workers.dev choices are explicit when needed, and replacing an existing Worker requires confirmation.
+- **Credential and shutdown cleanup**: each login is limited to one deployment and does not reuse existing Wrangler or OS credentials. Windows temporary credential directories are restricted to the current user; generic file, preview, attachment and plugin-resource routes deny relay-tool and credential directories. Shutdown and startup clean only app-owned directories confirmed to be unoccupied.
+- **Preserve new credentials on deployment errors**: cancellation is available before upload; after upload starts, persistence and cleanup continue even if settings closes. If saving or enabling the uploaded deployment fails, the new URL/key remain visible with an error. Local deletion does not confirm Cloudflare revocation or log out the browser.
+
 🐛 Fixes
 - **Preserve native CLI request identity** (#1490): Codex initialization now uses a non-originating handshake instead of replacing the User-Agent, originator or UA suffix with CC GUI branding. The installed CLI generates its own version, platform information and request headers and presents the Codex CLI's own default identity (codex_cli_rs; requires Codex 0.131 or later). Shared ACP initialization no longer sends optional CC GUI client information; file access, question and plan-approval capabilities are unchanged.
 - **Skills do not rewrite the global Codex config in full-access mode**: the native identity makes Codex treat CC GUI as a first-party client, which turns on automatic installation of MCP servers that a skill needs. CC GUI now launches Codex with that feature off, so naming a skill in a message (including skills shipped inside a repository) does not write the skill's MCP servers into the global Codex config (config.toml) without confirmation, matching the previous behavior.
@@ -374,22 +382,6 @@ export const CHANGELOG_DATA: ChangelogEntry[] = [
 - **Skipping a question no longer raises a bogus permission card**: a skip used to be sent as a denial, so CodeBuddy recorded it in the turn's permission denials, the app showed a "permission required" card plus a system notification, and the model received an error result. It now sends CodeBuddy's native skip and the turn continues. An empty answer counts as a skip; a malformed answer fails before submission and leaves the card retryable; declined or skipped questions are no longer parsed into a grant card.
 - **Long CLI model names are fully readable** (#1482, fixes #1477): the model flyout widens to fit its content up to 480px, opens on whichever side has room with 16px from the viewport edge, and wraps model names and descriptions instead of truncating them, including unbroken long strings. The composer trigger's hover tooltip now carries the full model name, the model ID when it differs and the effort level. The width is locked to what it was before a search, so filtering out long names no longer shifts the flyout or the search field; closing the menu by clicking outside also clears the search; channel names wrap to show the full name and expanding the channel list no longer widens the flyout.
 - **One fork entry per turn**: when tool calls split a reply into several segments, each segment used to show its own fork icon. The entry now appears only on the last segment of the turn, reveals on hover or keyboard focus, keeps copy always visible, and stays in place as a disabled placeholder while streaming.`,
-    },
-  },
-  {
-    version: "1.2.2",
-    date: "2026-11-05",
-    content: {
-      zh: `新功能
-- **中转登录部署**：设置 → 远程访问 → 外网访问的部署按钮改为下拉菜单，依次为「一键部署 / 登录部署 / 下载源码」。保留原 API Token 部署和源码下载，新增官方 Wrangler 浏览器授权；首次自动准备独立的 Node/Wrangler，无需手动安装。单账户自动继续，多账户选择目标，首次使用可设置 workers.dev 子域，已有 Worker 需确认覆盖和更换密钥。部署后自动保存并回填 URL/KEY。
-- **CI 测试隔离**：状态条的 UI/会话恢复测试改用独立 IPC 夹具，避免真实 WebSocket 重连在测试环境销毁后触发异常；生产通信逻辑和现有行为断言保持不变。
-- **临时授权保护**：登录资料使用独占占用标记；正常退出等待本次任务清理，重启只回收已失去占用的新格式目录，不删除其他实例的活跃登录或无法判定归属的旧格式目录。Windows 凭证目录及其子项仅授予当前用户访问。普通文件读取、搜索、复制、剪贴板导出、预览、附件与插件目录资源不能访问中转工具及认证目录，包含便携模式。
-- **授权与失败处理**：一次登录仅供一次部署任务使用，不跨任务或重启复用；不读取用户现有 Wrangler 凭据或系统凭据库，授权 Token 不通过登录接口进入前端。结束后尝试撤销本次授权并清理本地临时文件；本地清理不等于 Cloudflare 已确认撤销，也不退出浏览器中的 Cloudflare 会话。上传前可取消；上传开始后由后端完成保存与清理，离开设置页不丢失新密钥。上传成功但保存或地址启用失败时，仍回填新 URL/KEY 并明确报错，不误报成功。登录部署仅限桌面端。`,
-      en: `Features
-- **Deploy a relay through browser login**: Settings → Remote access → Internet access now offers an ordered dropdown: Deploy / Login & deploy / Download source. Existing API Token deployment and source export remain available. Official Wrangler authorization uses an automatically prepared, private Node/Wrangler runtime. One account proceeds automatically; multiple accounts require a choice, a missing workers.dev subdomain prompts for setup, and replacing an existing Worker requires explicit consent. The relay URL/key are saved and filled in automatically.
-- **CI test isolation**: status-strip UI/session-restoration tests now use isolated IPC fixtures, preventing real WebSocket reconnect callbacks after test-environment teardown. Production transport behavior and existing behavioral assertions are unchanged.
-- **Temporary credential protection**: exclusive leases distinguish active logins from abandoned profiles. Normal exit waits for task cleanup; startup recovers abandoned marked profiles without deleting another instance's active login or guessing ownership of legacy unmarked directories. Windows credential directories inherit current-user-only access. Generic file reads, search, copy, clipboard export, previews, attachments and plugin directory assets cannot access relay tools or credentials, including portable mode.
-- **Authorization and failure handling**: one login serves one deployment task and is never reused across tasks or restarts. Existing Wrangler credentials and the OS credential store are untouched; login IPC never returns OAuth tokens. Completion attempts revocation and removes local credentials; local cleanup does not confirm Cloudflare revocation or log the browser out of Cloudflare. Cancellation is available before upload; once uploading, the backend owns persistence and cleanup even if settings are closed. Post-upload save or activation failures retain the new URL/key and report the error instead of showing success. Login deployment is desktop-only.`,
     },
   },
   {
