@@ -29,6 +29,160 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.3.0",
+    date: "2026-12-15",
+    content: {
+      zh: `✨ 对话与阅读
+- **新增「始终显示回复明细」**（#1622）。在「设置 → 通用」开启后，每条已完成回复下方都会显示时间、耗时、用量和模型。默认仍在悬停时显示。下一轮开始后，之前的回复明细也能继续查看。
+- **Markdown 预览记住每个文件的阅读位置**（#1638）。切回已打开的页签，或进入编辑模式后未改动就返回预览，都可以接着读。手动滚动或查找定位后，图片加载不会再把你拉回旧位置。
+
+🗂️ 上下文压缩与会话历史
+- **本地 Codex 使用原生压缩命令**（#1628）。点击「压缩」或触发自动压缩时，应用直接调用 Codex App Server。停止时会请求中断当前压缩，给 Codex 时间保存记录。重开会话后，已识别的压缩摘要显示为「已压缩上下文」，最后一条真实回复仍保留明细和分支入口。
+- **Pi 和 OMP 的压缩记录显示为一行灰色提示**（#1620）。即使摘要为空也能看到压缩发生的位置。升级后会更新相关旧会话的侧栏计数和搜索索引，保留自定义标题。已隐藏的插件内容不会因摘要原样引用而重新出现在搜索结果中。
+- **跨端查看正在进行的对话时，保留完整回复**。历史页晚到时，同一段回复只显示一次。即使新回复开头与压缩前的回答相同，后续文字也能接上原来的开头。
+
+🛠️ 工具调用与文件改动
+- **同名工具并发执行时，结果按调用编号配对**（#1625）。从另一台设备中途加入也能看到对应的成功或失败结果。重开 Pi 和 OMP 会话后，失败的编辑仍保留错误信息。
+- **编辑部分失败时，只统计确认写入的文件**。「已编辑」按文件显示可用的增删行数，插件通知在有对应差异时附上预览。同一次调用里的相对路径和绝对路径指向同一文件时只计一次，多次编辑的增删行数仍会累加。
+- **修复暂存状态变化后差异预览空白**。变更列表里仍有记录但文本差异为空时，会再核对一次仓库状态并跟随文件所在的分组。部分暂存时保留所选分组，区分「没有变更」「读取失败」和「暂时无法显示差异」，点击文件可以重试。
+
+🪟 Windows 修复
+- **Antigravity 旧会话保留原工作区**（#1640）。新建会话、续聊或撤销附加目录授权时，避免旧会话被移到其他项目。单条损坏的归属记录也不会中断其他会话的扫描。
+- **修复内置终端启动时报「参数错误」**（#1627）。系统环境变量包含多段值时，启动终端前会先处理其中的空字符，避免出现系统错误 87。`,
+      en: `✨ Chat and reading
+- **Always show reply details** (#1622). Enable this in Settings → General to keep the time, duration, token usage and model visible under each completed reply. Hover remains the default. Details for earlier replies stay available while the next reply streams.
+- **Markdown previews remember your place in each open file** (#1638). Pick up where you left off when switching tabs or returning from edit mode without making changes. Once you scroll or jump to a search result, loading images won't pull you back to the old position.
+
+🗂️ Context compaction and history
+- **Local Codex sessions use native compaction** (#1628). Manual and automatic compaction now go through Codex App Server. Stop requests an interrupt and gives Codex time to save the turn. When you reopen a session, recognized summaries appear as compaction markers. Reply details and the fork action stay with the last actual reply.
+- **Pi and OMP show each compaction as a single gray line** (#1620), even when the summary is empty. Upgrading refreshes sidebar counts and search indexes for affected sessions while preserving custom titles. Hidden plugin content stays out of search results when a summary quotes it verbatim.
+- **Follow a live conversation from another device without losing the start of a reply**. Late history loads show overlapping text once and preserve the full new reply even if it begins with the same words as the answer before compaction.
+
+🛠️ Tool calls and file changes
+- **Parallel calls to the same tool match results by call ID** (#1625), including when you join from another device while a tool is running. Failed edits retain their error details when you reopen a Pi or OMP session.
+- **Partial edits count only confirmed writes**. The edited files list shows line counts per file when available. Plugin notifications include a preview when the tool reports a diff for that file. Relative and absolute paths to the same file count once per call. Line counts still add up across separate edits.
+- **Fixed a blank diff preview after the staging state changes**. When a file is still listed but its text diff is empty, CC GUI re-checks the repository state and follows the file's group. With partial staging the selected group stays, and “No changes”, a load error and “diff unavailable” are shown as distinct messages. Click the file to try again.
+
+🪟 Windows fixes
+- **Antigravity sessions stay in their original workspace** (#1640) when you start or resume a conversation or revoke access to an additional directory. A damaged workspace record no longer stops other sessions from being scanned.
+- **Fixed “The parameter is incorrect” when opening the integrated terminal** (#1627). CC GUI handles embedded null characters in multi-value environment variables before starting the terminal, preventing Windows error 87.`,
+    },
+  },
+  {
+    version: "1.2.9",
+    date: "2026-12-12",
+    content: {
+      zh: `✨ 新功能
+- **侧栏顶部新增「进行中」**（#1597）。这里汇总了各工作区正在运行的会话，等你回答问题、授权或确认计划的会话排在最前。即使关掉了页签，也能点回去处理。
+- **长对话新增「轮次目录」**（#1598）。加载到第 3 条用户消息后，悬停在右上角的轮次按钮上即可预览每轮提问。点击摘要跳到对应位置，后续回复不会把你拉回底部。
+- **支持 OpenCode 2.x**（#1593）。可以续聊、切换模型、进入或退出计划模式，也可以直接在对话里填写表单，选填项可留空。仍支持 OpenCode 1.x。
+- **一键收起历史会话列表**（#1616）。点击「加载更多」后，用列表左侧的上箭头即可回到第一页，不影响当前对话和其他工作区。
+
+⚡ 长对话与分屏
+- **流式回复会复用已渲染的 Markdown 表格和代码块**。超长代码块先显示原文，再分批高亮。选中代码时暂停高亮，点击复制仍可得到完整代码。
+- **向上滚动时暂停自动跟随**。加载更早的消息时保留阅读位置，滚回底部附近即可恢复跟随。
+- **切出对话后暂停动画和代码高亮**。关闭页签后会按需释放历史缓存，后台任务继续运行，待发消息和审批仍会保留。
+- **重启后先恢复页签，再还原分屏布局**。新对话首次发送后留在原来的分屏里，关闭页签时也会移除对应的分屏。
+
+🔧 引擎与模型
+- **输入框显示下一条消息要用的模型**（#1605，关联 #1554）。优先使用当前页签所选模型，其次沿用上次请求的模型。只有 CLI 历史时使用引擎默认值。续聊和插件翻译不再误用网关改写的模型名。
+- **Qoder**（#1585、#1592）获取模型列表时不再触发 MCP 登录。新建或恢复会话时会核对模型和推理强度。若 MCP 登录提示出现后 90 秒仍无进展，会提示你在 Qoder CLI 完成登录后重试。
+- **OpenCode** 修复了流式回复中偶发的中文和表情乱码，每轮结束后会关闭事件连接。权限答复发送失败时，本地会结束等待并提醒你先检查会话状态再重试。
+- **重新打开导入的 Codex 会话时**，命令、输出和后台通知会归入可展开的过程组，回复正文不再夹杂日志。分叉时也会保留后台通知之后的回复。
+- **Claude Code 的压缩摘要**（#1604，关联 #1603）在历史记录中显示为「已压缩上下文」，不再被当成你的提问。
+- **OMP 支持多端同步**。在一端回答或跳过问题后，其他已连接的客户端会同步更新这条问题的状态，避免重复作答。
+
+🐛 其他改进与修复
+- **加载历史时保留实时消息**，避免新回复、工具结果和问题卡丢失或重复。旧计划不会盖住新版的审批入口，重启桌面端后仍能在「进行中」找到已保存的待审计划。
+- **切换会话时**，未提交的回答和待发图片不再出现在另一段对话里。快速点击多张图片时，只预览最后点击的那张。
+- **侧栏隐藏本地空会话**，草稿、置顶项和纯图片对话仍然可见。无标题的会话显示为「未命名会话」，长标题也不会挤掉工作区操作按钮。
+- **聊天错误提示**（#1614）显示 10 秒后自动收起。鼠标悬停或键盘焦点移入时会暂停计时。
+- **文件改动预览**能正确统计文件开头有空行时的增删行数，多处编辑共用参数时也能显示各自的文件路径。
+- **Windows「跟随系统」**（#1606，关联 #1553）可随系统切换浅色和深色，重启后也不再卡在深色模式。
+- **加载过程中停用的插件**不会在加载完成后自行启用。
+- **在已归档的仓库下创建 worktree 后**，侧栏会自动恢复父仓库，并将 worktree 列在它下面。`,
+      en: `✨ Features
+- **The new Active section at the top of the sidebar** (#1597) lists running sessions across workspaces. Questions, permission requests and plans awaiting review come first. Click a session to pick up where you left off, even after closing its tab.
+- **Jump to an earlier question** (#1598). Once three of your messages have loaded, the Conversation TOC appears in the upper right. Hover to preview your prompts and click one to jump to it. New replies won’t pull you back to the bottom.
+- **OpenCode 2.x support** (#1593) lets you resume sessions, switch models, enter or leave plan mode and fill out forms in chat. You can leave optional fields blank. OpenCode 1.x remains supported.
+- **Collapse a longer session list in one click** (#1616). After using “Load more”, click the up arrow on the left to restore the initial list without changing the current chat or other workspaces.
+
+⚡ Long conversations and split views
+- **Streaming replies reuse rendered Markdown tables and code blocks**. Very long code blocks appear as plain text first, then gain syntax highlighting in batches. Highlighting pauses while you select code, and the copy button still copies the full block.
+- **Keep your place in the conversation** when loading older messages. Scroll up to pause automatic scrolling and back near the bottom to resume it.
+- **Chat animations and code highlighting pause** when you switch away from chat. Closing a tab frees cached history as needed. Background tasks continue, and queued messages and pending approvals stay available.
+- **Split views restore after tabs reopen** on startup. A new chat stays in its pane after the first send, and closing a tab removes its pane.
+
+🔧 Engines and models
+- **The composer shows the model for your next message** (#1605, #1554). It uses the model you picked in the tab, then the one last requested in that session. Sessions with only CLI history use the engine default. Follow-ups and plugin translations no longer reuse model names rewritten by a gateway.
+- **Qoder** (#1585, #1592) lists models without triggering MCP sign-in and checks the model and reasoning effort when starting or resuming a session. If a turn stalls for 90 seconds after an MCP sign-in prompt, you’ll see instructions to sign in through Qoder CLI and retry.
+- **OpenCode** preserves Chinese characters and emoji across streaming chunks and closes the event connection after each turn. If a permission reply fails, the app stops waiting locally and asks you to check the session before retrying.
+- **Codex** keeps commands, output and background notifications in expandable process groups when you reopen an imported session. Forks also retain replies that follow background notifications.
+- **Claude Code** (#1604, #1603) shows compaction summaries as “Conversation compacted” when you reopen a chat. They no longer count as your prompts.
+- **OMP** syncs answered and skipped questions across connected clients to prevent duplicate replies.
+
+🐛 Other improvements and fixes
+- **Loading history preserves incoming messages** without losing or duplicating replies, tool results or questions. Older plans no longer hide the latest approval controls. Saved plans awaiting review reappear in Active after a desktop restart.
+- **Unsubmitted answers and pending images no longer carry over to another chat** when you switch sessions. If you click several images in quick succession, only the last one opens.
+- **The sidebar** hides empty local records while keeping drafts, pinned sessions and image-only chats visible. Sessions without a title appear as “Untitled session”. Long titles leave room for workspace actions.
+- **Chat error banners** (#1614) close after 10 seconds. Hovering or moving keyboard focus into a banner pauses the timer.
+- **File change previews** now count added and removed lines correctly when a file starts with a blank line and show the right path when edits share arguments.
+- **Windows system theme tracking** (#1606, #1553) now follows light and dark mode changes and no longer gets stuck in dark mode after a restart.
+- **Plugins disabled while loading** stay disabled when loading finishes.
+- **Creating a worktree in an archived repository** automatically restores the parent repository in the sidebar and lists the worktree beneath it.`,
+    },
+  },
+  {
+    version: "1.2.8",
+    date: "2026-12-05",
+    content: {
+      zh: `✨ 新功能
+- **MCP 服务：本机其他应用可以驱动 CC GUI 会话**：在「设置 → MCP 服务」中开启后，会在本机 127.0.0.1:14300 提供一个需要访问凭证的 MCP 服务。MCP 客户端可以为 GitHub PR 创建 worktree、开新会话、在已有会话里继续发消息、等待结果或停止运行。这些会话会出现在侧栏，你可以随时查看。该服务默认关闭，网页无法访问。
+- **插件可以向 MCP 服务开放工具**（SDK 0.3.28，需要 \`mcp:tool\` 权限）：插件通过 \`ctx.mcp.registerTool\` 注册的工具，会以 \`<插件 id>__<名称>\` 的名字出现在 MCP 工具列表中。
+- **侧栏会话可按引擎筛选、分组**：工作区标题行新增筛选按钮。可以多选引擎，也可以点「仅此」只看一个引擎；筛选对所有工作区生效，并会被记住。显示方式可以切换为「按引擎分组」。
+- **复制 Claude 续接命令**（#1578，关联 #1576）：会话右键菜单可以复制 \`claude --resume <会话 ID>\`，用来在终端里接着这段对话。请在该会话的工作区目录中运行。
+
+⚡ 性能
+- **OMP 改用常驻进程**（#1539）：一个 \`omp --mode acp\` 进程供多个会话、多个工作区并发复用，发送不再每次冷启动；切换模型和推理强度立即生效；切换页签或新建对话时会提前预热；空闲 2 小时后自动退出。
+- **工具差异与参数预览更省**（#1539）：只生成显示上限内的行，点「显示全部」才构建完整内容；结果会缓存，重新打开面板或折叠后展开不再重复解析。
+
+🐛 修复
+- **OMP 工具行显示真实工具名**（#1539）：过程条不再把命令或文件内容当作工具名；同名工具并发执行时，结果能对应回各自的调用。
+- **OMP 权限确认交给用户**（#1539）：在非完全访问模式下，OMP 请求执行工具时会显示问题卡，由你决定是否允许，不再自动放行。
+- **OMP 会话的原模型被删除后仍能继续对话**（#1539）：会自动切换到本次发送所选的模型。
+- **OMP 上下文用量条显示真实占用**（#1539）：不再把整轮多步调用的累计值当作当前上下文大小。
+- **兼容 \`slug\` 形式的模型目录**（#1574）：智谱等服务商返回 \`{models:[{slug}]}\` 时，模型列表不再为空。
+- **改名后 Claude Code 终端里也显示会话标题**（#1577，关联 #1575）：改名、清空标题、分叉时，会同时写入 Claude Code 使用的两种标题记录。
+- **发版审查修复**：
+  - OMP 会话点击「停止」后，下一次发送不再误报「会话文件已被外部修改」，也不会因此重启 OMP 进程。
+  - 侧栏引擎筛选记录的是被隐藏的引擎。之后新用的引擎默认显示，不会一出现就被藏起来。
+  - 「按引擎分组」先分组再在组内分页，较旧引擎的组不会被挤出第一页。
+  - 筛选菜单里会话数相同的引擎按固定顺序排列，勾选时各行不再换位。`,
+      en: `✨ Features
+- **MCP server: let other apps on this computer drive CC GUI sessions**: Turn it on in Settings → MCP Server. It serves MCP on 127.0.0.1:14300 and requires an access token. MCP clients can create a worktree for a GitHub PR, start a session, send follow-ups to an existing session, wait for the result, or stop a run. These sessions appear in the sidebar, where you can watch them. The server is off by default and cannot be reached from web pages.
+- **Plugins can offer tools to the MCP server** (SDK 0.3.28, \`mcp:tool\` permission): Tools that a plugin registers with \`ctx.mcp.registerTool\` appear in the MCP tool list as \`<pluginId>__<key>\`.
+- **Filter and group sidebar sessions by engine**: A new filter button in the workspace header lets you pick several engines, or click "Only" to show a single engine. The filter applies to every workspace and is remembered. You can also switch the layout to "Group by engine".
+- **Copy a Claude resume command** (#1578, #1576): The session context menu can copy \`claude --resume <session id>\`, which continues the conversation in a terminal. Run it in the session's workspace folder.
+
+⚡ Performance
+- **OMP runs as one resident process** (#1539): A single \`omp --mode acp\` process serves sessions in every workspace concurrently, so sends no longer cold-start OMP. Model and effort changes apply immediately, OMP warms up when you switch tabs or open a new chat, and it exits after 2 hours idle.
+- **Lighter tool diff and argument previews** (#1539): Only the lines within the display limit are built, and the full content is built only when you click "Show all". Results are cached, so reopening a panel or expanding it again does not parse it again.
+
+🐛 Fixes
+- **OMP tool rows show the real tool name** (#1539): The process strip no longer uses a command or file contents as the tool name, and results from concurrent calls to the same tool match their own calls.
+- **You decide OMP permission requests** (#1539): Outside full access, a tool request from OMP shows a question card for you to answer instead of being approved automatically.
+- **OMP sessions keep working after their original model is removed** (#1539): The session switches to the model selected for the new message.
+- **OMP context bar shows the real context usage** (#1539): It no longer shows the total summed across a multi-step turn as the current context size.
+- **Model catalogs that list \`slug\`** (#1574): Providers such as Zhipu that return \`{models:[{slug}]}\` no longer produce an empty model list.
+- **Claude Code shows session titles in the terminal after a rename** (#1577, #1575): Renaming, clearing a title and forking now write both title records that Claude Code reads.
+- **Release review fixes**:
+  - After you stop an OMP turn, the next send no longer reports that the session file was changed outside the app, and no longer restarts the OMP process because of it.
+  - The sidebar engine filter stores the engines you hid, so engines you start using later show by default instead of being hidden as soon as they appear.
+  - "Group by engine" groups first and then pages within each group, so groups for older engines are not pushed off the first page.
+  - Engines with the same session count keep a fixed order in the filter menu, so rows no longer move when you check or uncheck one.`,
+    },
+  },
+  {
     version: "1.2.7",
     date: "2026-12-01",
     content: {

@@ -1108,9 +1108,14 @@ fn parse_pi_family_line_with_sidecar(
             // result，前端才能把失败的编辑与成功区分开（不误报 file-changed）。
             let mut result = value.get("result").cloned();
             if value.get("isError").and_then(Value::as_bool) == Some(true) {
-                if let Some(Value::Object(fields)) = result.as_mut() {
-                    fields.entry("isError").or_insert(Value::Bool(true));
-                }
+                result = Some(match result {
+                    Some(Value::Object(mut fields)) => {
+                        fields.insert("isError".into(), Value::Bool(true));
+                        Value::Object(fields)
+                    }
+                    Some(Value::String(text)) => serde_json::json!({"text":text,"isError":true}),
+                    content => serde_json::json!({"content":content,"isError":true}),
+                });
             }
             out.push(super::tool_result_patch_with_id(
                 name,
@@ -1712,6 +1717,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &home);
         let ws = std::env::temp_dir().join(format!(
             "ccgui-next-omp-plan-ws-{}",
@@ -1751,6 +1757,11 @@ mod tests {
         // 回合结束由 omp_acp 驱动恢复；这里直接验证恢复账不残留。
         built.mcp_restore.unwrap().restore();
         assert!(!ws.join(".omp").join("mcp.json").exists());
+        // Left pointing at the deleted dir, HOME broke later tests that read it.
+        match previous_home {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"),
+        }
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -2489,6 +2500,15 @@ mod tests {
             Some(&serde_json::json!({}))
         );
 
+        for raw in [serde_json::json!("failed"), serde_json::json!({"isError":false}), Value::Null] {
+            let result = parse(serde_json::json!({
+                "type":"tool_execution_end", "toolName":"edit", "isError":true, "result":raw
+            })).unwrap();
+            assert_eq!(result["isError"], true);
+            if raw.is_string() {
+                assert_eq!(result["text"], raw);
+            }
+        }
         let succeeded = parse(serde_json::json!({
             "type": "tool_execution_end",
             "toolCallId": "call_ok",

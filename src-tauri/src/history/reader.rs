@@ -444,6 +444,7 @@ fn message_footprint(m: &Message) -> usize {
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
+        + m.tool_call_id.as_deref().map(str::len).unwrap_or(0)
         + m.model.as_deref().map(str::len).unwrap_or(0)
         + m.effort.as_deref().map(str::len).unwrap_or(0)
         + m.args.as_ref().map(value_footprint).unwrap_or(0)
@@ -695,6 +696,8 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         },
         ts: message.ts.clone(),
         path: None,
+        compact_command_seq: None,
+        tool_call_id: message.tool_call_id.clone(),
         args: if delegation {
             message.args.clone()
         } else {
@@ -1256,6 +1259,7 @@ pub(super) fn delete_session_blocking(
         "session_models",
         "session_efforts",
         "session_providers",
+        "session_workspaces",
         "session_archives",
     ] {
         tx.execute(
@@ -1274,11 +1278,13 @@ pub async fn delete_session(
     engine: String,
     session_id: String,
 ) -> Result<(), String> {
-    // A parked CLI keeps the transcript in memory: retire it before the delete
-    // so it cannot write the session back. Running turns are left alone, as for
-    // every other engine.
+    // A parked CLI or resident daemon keeps the transcript in memory: retire
+    // or close the session before deleting so it cannot write the file back.
+    // Running turns are left alone, as for every other engine.
     if engine == "codebuddy" {
         state.processes.retire_codebuddy(&session_id).await?;
+    } else if engine == "omp" {
+        state.omp_daemon.close_session(&session_id).await;
     }
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
@@ -2232,7 +2238,7 @@ mod tests {
             vec![1, 0, 0],
             "未入库文件失败不能让健康会话反复重解析"
         );
-        assert_eq!(version.as_deref(), Some("12"));
+        assert_eq!(version.as_deref(), Some(super::super::scanner::TITLE_VERSION));
         assert!(signature.is_some_and(|value| !value.is_empty()));
         assert_eq!(list_sessions_from(&db).unwrap().len(), 1);
         // 文件可读且内容变化后仍能入库，不把跳过状态永久固化。
@@ -2306,7 +2312,7 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-        assert_eq!(completed, "12");
+        assert_eq!(completed, super::super::scanner::TITLE_VERSION);
         assert_eq!(
             list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
             Some("保留名称")
@@ -3571,6 +3577,8 @@ mod tests {
             text: String::new(),
             ts: None,
             path: None,
+            compact_command_seq: None,
+            tool_call_id: None,
             args: None,
             result: None,
             todos: None,
@@ -4487,6 +4495,8 @@ mod tests {
             text: "ok".into(),
             ts: None,
             path: None,
+            compact_command_seq: None,
+            tool_call_id: None,
             args,
             result,
             todos: None,
@@ -4513,6 +4523,9 @@ mod tests {
         let bare = ParsedSession {
             messages: vec![row(None, None)],
         };
+        let mut identified = row(None, None);
+        identified.tool_call_id = Some("c".repeat(256));
+        assert_eq!(message_footprint(&identified), parsed_footprint(&bare) + 256);
         assert!(
             parsed_footprint(&full) > parsed_footprint(&bare) + 39_000,
             "the payloads, not the row, drive the footprint",

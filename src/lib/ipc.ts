@@ -89,6 +89,10 @@ export interface TodosPayload {
 /** One AskUserQuestion question as the CLI emits it (control protocol). */
 export interface QuestionSpec {
   question: string;
+  /** Stable protocol field key; older cards use the displayed question. */
+  answerKey?: string;
+  /** Omitted on legacy cards, where every question requires an answer. */
+  required?: boolean;
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
@@ -99,7 +103,9 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
-  role: string; // "user" | "assistant" | "tool" | "thinking"
+  /** On a confirmed compaction summary, the command's seq in this transcript. */
+  compactCommandSeq?: number;
+  role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -107,10 +113,8 @@ export interface Message {
   args?: unknown;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
-  /** The engine's id for this tool call, when it reported one. Runtime-only:
-   *  a live result patch pairs to its call on this, so parallel calls of one
-   *  tool (four `TaskCreate` in a batch) each settle their own row. History
-   *  rows do not carry it — the backend pairs results by id while folding. */
+  /** Engine call id, shared by live events and transcript rows when available.
+   *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;
@@ -134,6 +138,11 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime-only grouping for output received without a local prompt.
+   *  Retained when history loading renumbers a live row. */
+  observedTurn?: number;
+  /** Stable callback identity if a live question or grant moved after history was loaded. */
+  actionSeq?: number;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
    * targeting `path`; pending until the user answers the card. `dir` is the
    * directory a grant would cover (grant_scope preview). `toolUseId` is the
@@ -154,6 +163,8 @@ export interface Message {
     runId: string;
     toolUseId?: string | null;
     questions: QuestionSpec[];
+    /** Approval choices presented through the regular question controls. */
+    kind?: "permission";
     permission?: { toolName: string; input?: Record<string, unknown> };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
@@ -639,6 +650,9 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
+   *  (default), true = keep per-reply metadata visible under completed replies. */
+  alwaysShowReplyDetails?: boolean | null;
   /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
   notificationsEnabled?: boolean | null;
   notificationSoundEnabled?: boolean | null;
@@ -1211,6 +1225,32 @@ export interface WebAccessInfo {
   availableIps?: LanIpEntry[];
 }
 
+/** An app that connected to the MCP server (its MCP clientInfo). */
+export interface McpServerClient {
+  name: string;
+  version: string;
+  lastSeenAt: number;
+}
+
+/** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+/** A tool a plugin offers through the MCP server (`ctx.mcp.registerTool`). */
+export interface McpServerPluginTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerInfo {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  /** Empty until the server is first switched on. */
+  token: string;
+  clients: McpServerClient[];
+  /** Why the launch-time start failed, if it did. */
+  startError: string | null;
+}
+
 // ---- DeepSeek Harness local host ----
 
 /** Snapshot of the DSH local host + CLI probe (`dsh_host_status`,
@@ -1585,8 +1625,9 @@ export const ipc = {
     // setPetScale above); invalidate this window's shared read cache too.
     settingsPromise = null;
   },
-  setWindowTheme: (dark: boolean) =>
-    invoke<void>("set_window_theme", { dark }),
+  /** "system" clears the native override so the window follows the OS. */
+  setWindowTheme: (theme: "system" | "light" | "dark") =>
+    invoke<void>("set_window_theme", { theme }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine
@@ -1620,6 +1661,19 @@ export const ipc = {
      *  开启了记忆、引擎支持挂载时传）。 */
     memoryBot?: string | null;
   }) => invoke<SendResult>("send_message", args),
+  /** 预热常驻 OMP ACP 守护进程（若带 sessionId 则同步预加载会话，不产生用户回合）。 */
+  prewarmOmpSession: (args: {
+    workspacePath: string;
+    sessionId: string | null;
+    model: string | null;
+    effort: string | null;
+    permission: string | null;
+    providerId: string | null;
+    memoryBot: string | null;
+  }) => invoke<void>("prewarm_omp_session", args),
+  /** 关闭常驻 OMP ACP 守护进程中的空闲会话句柄（释放内存，不影响守护进程与其他会话）。 */
+  closeOmpSession: (sessionId: string) =>
+    invoke<void>("close_omp_session", { sessionId }),
   closeIdleCodeBuddy: (sessionId: string) =>
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
@@ -2031,6 +2085,8 @@ export const ipc = {
       decision,
       feedback: feedback ?? null,
     }),
+  /** 启动时恢复仍在等待用户处理的计划。 */
+  listPendingPlanReviews: () => invoke<PlanReview[]>("list_pending_plan_reviews"),
   /** 会话的计划审批历史（重启后历史页加载；按 planId/revision 去重）。 */
   listPlanReviews: (engine: string, sessionId: string) =>
     invoke<PlanReview[]>("list_plan_reviews", { engine, sessionId }),
@@ -2248,6 +2304,16 @@ export const ipc = {
   webAccessStatus: () => invoke<WebAccessInfo | null>("web_access_status"),
   webAccessAvailableIps: () => invoke<LanIpEntry[]>("web_access_available_ips"),
   webAccessRotateToken: () => invoke<string>("web_access_rotate_token"),
+  mcpServerStatus: () => invoke<McpServerInfo>("mcp_server_status"),
+  mcpServerSetEnabled: (enabled: boolean) =>
+    invoke<McpServerInfo>("mcp_server_set_enabled", { enabled }),
+  mcpServerRotateToken: () => invoke<McpServerInfo>("mcp_server_rotate_token"),
+  /** Answers an `mcp-server://request` the desktop window handled. */
+  mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
+    invoke<void>("mcp_server_reply", { requestId, result, error }),
+  /** The tools enabled plugins offer, so tools/list answers without the window. */
+  mcpServerSetPluginTools: (tools: McpServerPluginTool[]) =>
+    invoke<void>("mcp_server_set_plugin_tools", { tools }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
