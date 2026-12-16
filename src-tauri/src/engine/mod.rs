@@ -178,6 +178,10 @@ pub struct SendRequest {
     /// MCP、不加载扩展。输入是不可信的第三方文本，必须真正零工具；引擎
     /// 不能兑现（`Engine::supports_no_tools`）时 prepare_launch 直接拒绝。
     pub no_tools: bool,
+    /// Load project-local `.pi` extensions/resources for `pi` (`--approve`) or
+    /// `omp` (`-e <workspace>/.pi/extensions`). Ignored when `no_tools` or
+    /// `allowed_tools` restricts extensions.
+    pub workspace_extensions: bool,
 }
 pub struct BuiltCommand {
     pub command: Command,
@@ -546,6 +550,32 @@ fn ensure_plan_approval(
     }
     Ok(())
 }
+/// Resolve the per-engine switch from the already-read settings snapshot.
+/// WSL argv is not path-mapped: refuse before build_command can inspect a
+/// remote workspace on the host or attach a host-only extension path.
+fn workspace_extensions_for_launch(
+    engine: &str,
+    settings: &crate::settings::AppSettings,
+    workspace: &Path,
+    restricted_tools: bool,
+    no_tools: bool,
+    wsl: bool,
+) -> Result<bool, String> {
+    let enabled = !restricted_tools && !no_tools && match engine {
+        // Exact stored path only: aliases or symlink targets must not inherit
+        // another workspace's approval, and a missing workspace fails closed.
+        "pi" => workspace.is_absolute() && settings
+            .pi_approved_workspace_paths
+            .iter()
+            .any(|approved| std::ffi::OsStr::new(approved) == workspace.as_os_str()),
+        "omp" => settings.omp_workspace_extensions,
+        _ => false,
+    };
+    if enabled && wsl {
+        return Err(format!("引擎 {engine} 的工作区 .pi 扩展开关当前只支持本机，不支持远程工作区(WSL)：请关闭工作区 .pi 扩展开关后重试"));
+    }
+    Ok(enabled)
+}
 
 /// Engines that run the host's compact entry as a driver-level command instead
 /// of a chat message: omp has a native `compact` rpc, and the codex app-server
@@ -646,6 +676,14 @@ fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
+    let workspace_extensions = workspace_extensions_for_launch(
+        engine,
+        &settings,
+        Path::new(&workspace_path),
+        allowed_tools.is_some(),
+        no_tools,
+        wsl,
+    )?;
     let req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
@@ -687,6 +725,7 @@ fn prepare_launch(
             .filter(|_| engine_impl.supports_memory()),
         allowed_tools,
         no_tools,
+        workspace_extensions,
     };
     let bin = engine_bin(&settings, engine);
     // Host-transport engines spawn through their driver instead: codex/grok
@@ -2602,6 +2641,69 @@ mod permission_tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
+        }
+    }
+
+    #[test]
+    fn pi_approve_requires_exact_workspace_authorization() {
+        let workspace = std::env::temp_dir().join("ccgui-pi-approve-approved");
+        let mut settings: crate::settings::AppSettings = serde_json::from_str(
+            r#"{"piWorkspaceExtensions": true}"#,
+        ).unwrap();
+        let mut request = req(None);
+        request.workspace = workspace.clone();
+        request.workspace_extensions = workspace_extensions_for_launch(
+            "pi", &settings, &workspace, false, false, false,
+        ).unwrap();
+        assert!(!argv(&pi_family::pi(), &request).contains(&"--approve".to_string()));
+
+        settings.pi_approved_workspace_paths.push(workspace.to_string_lossy().into_owned());
+        request.workspace_extensions = workspace_extensions_for_launch(
+            "pi", &settings, &workspace, false, false, false,
+        ).unwrap();
+        assert!(argv(&pi_family::pi(), &request).contains(&"--approve".to_string()));
+
+        let other = std::env::temp_dir().join("ccgui-pi-approve-other");
+        assert_eq!(workspace_extensions_for_launch("pi", &settings, &other, false, false, false), Ok(false));
+        settings.pi_approved_workspace_paths.push(String::new());
+        assert_eq!(workspace_extensions_for_launch("pi", &settings, Path::new(""), false, false, false), Ok(false));
+        settings.pi_approved_workspace_paths.push("relative/project".into());
+        assert_eq!(workspace_extensions_for_launch("pi", &settings, Path::new("relative/project"), false, false, false), Ok(false));
+    }
+
+    #[test]
+    fn workspace_extensions_launch_settings_are_local_and_unrestricted_only() {
+        let mut settings = crate::settings::AppSettings::default();
+        let approved = std::env::temp_dir().join("ccgui-pi-approve-approved");
+        let other = std::env::temp_dir().join("ccgui-pi-approve-other");
+        settings.pi_approved_workspace_paths.push(approved.to_string_lossy().into_owned());
+        for omp in [false, true] {
+            settings.omp_workspace_extensions = omp;
+            for (engine, enabled) in [("pi", true), ("omp", omp), ("codex", false)] {
+                assert_eq!(
+                    workspace_extensions_for_launch(engine, &settings, &approved, false, false, false),
+                    Ok(enabled)
+                );
+                if engine == "pi" {
+                    assert_eq!(workspace_extensions_for_launch(engine, &settings, &other, false, false, false), Ok(false));
+                    assert_eq!(workspace_extensions_for_launch(engine, &settings, Path::new(""), false, false, false), Ok(false));
+                }
+                let remote = workspace_extensions_for_launch(engine, &settings, &approved, false, false, true);
+                if enabled {
+                    assert!(remote.unwrap_err().contains("WSL"));
+                } else {
+                    assert_eq!(remote, Ok(false));
+                }
+                for wsl in [false, true] {
+                    for (limited, no_tools) in [(true, false), (false, true), (true, true)] {
+                        assert_eq!(
+                            workspace_extensions_for_launch(engine, &settings, &approved, limited, no_tools, wsl),
+                            Ok(false)
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2610,6 +2712,7 @@ mod permission_tests {
         for session_id in [None, Some("existing-session".to_string())] {
             let mut request = req(None);
             request.session_id = session_id;
+            request.workspace_extensions = true;
             request.allowed_tools = Some(vec![
                 "read".into(),
                 "grep".into(),
@@ -2622,6 +2725,7 @@ mod permission_tests {
                 .any(|args| args == ["--tools", "read,grep,find,ls"]));
             assert!(args.contains(&"--no-extensions".to_string()));
             assert!(!args.contains(&"--extension".to_string()));
+            assert!(!args.contains(&"--approve".to_string()));
             assert!(!args.contains(&"--auto-approve".to_string()));
         }
     }
@@ -2677,11 +2781,13 @@ mod permission_tests {
     fn pi_no_tools_launch_disables_tools_mcp_and_extensions() {
         let mut request = req(None);
         request.no_tools = true;
+        request.workspace_extensions = true;
         let args = argv(&pi_family::pi(), &request);
         for flag in ["--no-tools", "--no-mcp", "--no-extensions", "--no-session"] {
             assert!(args.contains(&flag.to_string()), "{flag} missing from {args:?}");
         }
         assert!(!args.contains(&"--extension".to_string()));
+        assert!(!args.contains(&"--approve".to_string()));
         assert!(!args.contains(&"--tools".to_string()));
         assert!(!pi_family::loads_served_model_bridge("pi", &request));
     }
